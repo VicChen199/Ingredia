@@ -112,14 +112,19 @@ Matching, processing, preferences, and favorites do not read these tables.
 - `pnpm test`, `pnpm typecheck`, and `pnpm build`.
 - With `pnpm dev` running on a database that predates this change, confirm
   the migration applies on start and `GET /api/captures/<owned-id>` returns
-  `evidence: []` and `regulatoryStatuses: []` for seeded ingredients.
+  `evidence: []` and `regulatoryStatuses: []` for agave syrup. Wheat returns
+  its citation and its US and EU rows.
 
 ## Constraints & decisions
 
-- **Schema and read surface only.** Production rows are the Catalog track's,
-  loaded by the seed, never by migration `INSERT`s
-  ([development-phases](../phases/development-phases.md)). This change adds no seed
-  rows; fixture rows live in tests.
+- **Seed loads the demo encyclopedia.** Production rows are loaded by the
+  seed, never by migration `INSERT`s
+  ([development-phases](../phases/development-phases.md)). The seed has evidence
+  and regulatory rows for the demo nine except agave syrup, and for the
+  signature ingredients whose catalog entries include them. Agave syrup and
+  any ingredient with no evidence or regulatory row has empty encyclopedia
+  lists. The catalog track stays future. Fixture rows in tests cover the read
+  contract.
 - **`claim_type` is an enum; `jurisdiction` is text.** The claim kinds are a
   closed list the UI groups by. Jurisdictions are open-ended (`…` in the
   [data model](../phases/data-model.md)), so adding one is a catalog row, not a
