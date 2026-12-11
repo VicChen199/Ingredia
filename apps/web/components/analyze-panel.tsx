@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { orderIngredientBreakdown } from "./ingredient-order";
+import { IngredientSources, type IngredientEvidence } from "./ingredient-sources";
 import { FavoriteButton } from "./favorites/favorite-button";
 
 export interface CaptureSummary {
@@ -28,6 +29,7 @@ export interface CaptureItemDetail {
       manufacturerUse: string;
       summary: string;
     } | null;
+    evidence: IngredientEvidence[];
     flags: Array<{
       id: string;
       code: string;
@@ -386,7 +388,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/25 pb-3">
             <div>
               <h2 className="text-lg font-semibold text-white">Ingredient Breakdown</h2>
-              <p className="text-sm text-white">
+              <p className="mt-3 text-sm text-white">
                 Matched against your encyclopedia and dietary preferences.
               </p>
             </div>
@@ -422,7 +424,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
           )}
 
           {/* Parsed Ingredients List */}
-          <div className="overflow-hidden rounded-lg border border-white/25 bg-white">
+          <div className="overflow-x-auto rounded-lg border border-white/25 bg-white">
             <table className="min-w-full divide-y divide-neutral-200 text-sm">
               <thead className="bg-ivory text-left font-bold text-forest">
                 <tr>
@@ -447,7 +449,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
                       <td className="px-4 py-3 font-semibold text-forest">
                         {item.rawToken}
                       </td>
-                      <td className="px-4 py-3 text-forest">
+                      <td className="min-w-64 max-w-xl px-4 py-3 text-forest">
                         {item.ingredient ? (
                           <div>
                             <span className="font-semibold">{item.ingredient.displayName}</span>
@@ -456,6 +458,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
                                 {item.ingredient.profile.summary}
                               </p>
                             )}
+                            <IngredientSources evidence={item.ingredient.evidence} />
                           </div>
                         ) : (
                           <span className="text-neutral-400 italic">Not in encyclopedia</span>
