@@ -16,7 +16,7 @@ Identity comes from `currentUserId()`. No client-supplied user id is used. Both 
 
 The list returns 200 and `CaptureView[]`, ordered by createdAt descending then id ascending; an empty list is `[]`. Detail returns 200 and one `CaptureView`. All capture statuses are readable. Items are ordered by sortOrder ascending. Reads never change database rows or process labels.
 
-`CaptureView` contains id, source, status, nullable blobName and rawText, ISO createdAt and updatedAt, and items. Each item contains sortOrder, rawToken, nullable ingredientId, matchStatus, and nullable ingredient. A linked ingredient contains id, slug, displayName, nullable profile, flags, evidence, and regulatoryStatuses. Profile contains originSummary, manufacturerUse, and summary. Evidence and regulatoryStatuses, their fields, order, and date format are defined in [evidence and regulatory status](../encyclopedia/evidence-and-regulatory.md); each is an empty array when the ingredient has none. Flags contain id, code, label, nullable categoryScope and productCategory, and enabledByUser, ordered by code. All flags are returned; enabledByUser reflects current UserPreference rows, not a category-applicability judgment. Unknown and ambiguous items retain their raw tokens with ingredient null when unlinked. Missing profiles remain null and missing items or flags are empty arrays.
+`CaptureView` contains id, source, status, lookupStatus (`idle`, `running`, or `finished`), lookupStartedAt (an ISO string, or null when a lookup has not been claimed), nullable blobName and rawText, ISO createdAt and updatedAt, and items. Each item contains sortOrder, rawToken, nullable ingredientId, matchStatus, and nullable ingredient. A linked ingredient contains id, slug, displayName, nullable profile, flags, evidence, and regulatoryStatuses. Profile contains originSummary, manufacturerUse, and summary. Evidence and regulatoryStatuses, their fields, order, and date format are defined in [evidence and regulatory status](../encyclopedia/evidence-and-regulatory.md); each is an empty array when the ingredient has none. Flags contain id, code, label, nullable categoryScope and productCategory, and enabledByUser, ordered by code. All flags are returned; enabledByUser reflects current UserPreference rows, not a category-applicability judgment. Unknown and ambiguous items retain their raw tokens with ingredient null when unlinked. Missing profiles remain null and missing items or flags are empty arrays.
 
 Missing/empty identity or a missing User row returns 401 `unauthorized` / `A signed-in user is required`. Detail ids use a shared nonempty-string Zod schema, without requiring CUID format. Invalid ids return 400 `validation_error` / `Invalid capture id`. Foreign and unknown captures return identical 404 `not_found` / `Capture not found`. Unexpected errors return 500 `internal` / `Internal error`. All errors use `{ error: { code, message } }`; no raw errors reach clients.
 
@@ -31,11 +31,13 @@ Queries load ingredient relations in batches and read enabled preferences once p
 | Caller disables gluten | A subsequent read returns that flag with enabledByUser false; the stored capture is unchanged. |
 | Capture belongs to someone else or does not exist | Identical 404 response. |
 | Empty detail id | 400 validation_error. |
+| Capture has never been claimed for lookup | `lookupStatus` is `idle` and `lookupStartedAt` is null. |
 
 Example detail (the list contains objects of the same shape):
 ```json
 {
   "id": "cap-1", "source": "camera", "status": "parsed",
+  "lookupStatus": "idle", "lookupStartedAt": null,
   "blobName": null, "rawText": "Wheat",
   "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z",
   "items": [{

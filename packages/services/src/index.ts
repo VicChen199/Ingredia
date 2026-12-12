@@ -15,3 +15,4 @@ export {
 export { stagePayload, onStage } from "./notify";
 export { readLabelText, parseOcrConnectionString, SAMPLE_LABEL_TEXT, OCR_TIMEOUT_MS } from "./ocr";
 export { cleanLabelText, LLM_TIMEOUT_MS } from "./label-cleanup";
+export { completeEncyclopediaLookup, downloadCitationPage } from "./encyclopedia-lookup";

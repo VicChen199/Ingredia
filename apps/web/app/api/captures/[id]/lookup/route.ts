@@ -1,0 +1,55 @@
+import { currentUserId } from "@project/auth";
+import {
+  LookupError,
+  claimEncyclopediaLookup,
+  getCapture,
+  readEncyclopediaLookupTarget,
+  runEncyclopediaLookup,
+} from "@project/domain";
+import { log } from "@project/log";
+import { completeEncyclopediaLookup, downloadCitationPage } from "@project/services";
+
+export const dynamic = "force-dynamic";
+
+type RouteContext = { params: Promise<{ id: string }> };
+
+function errorResponse(code: string, message: string, status: number): Response {
+  return Response.json({ error: { code, message } }, { status });
+}
+
+export async function POST(request: Request, context: RouteContext): Promise<Response> {
+  let userId: string;
+  try {
+    userId = await currentUserId();
+  } catch {
+    return errorResponse("UNAUTHENTICATED", "a signed-in user is required", 401);
+  }
+
+  const rawBody = await request.text();
+  if (rawBody.trim()) {
+    return errorResponse("LOOKUP_BODY_NOT_ALLOWED", "a request body is not allowed", 400);
+  }
+
+  const { id } = await context.params;
+
+  try {
+    const target = await readEncyclopediaLookupTarget(id, userId);
+    if (target === "idle") return Response.json({ lookupStatus: "idle" });
+    const claimed = await claimEncyclopediaLookup(id, userId);
+    if (!claimed) throw new LookupError("LOOKUP_IN_PROGRESS", 409, "a lookup is already running");
+    await runEncyclopediaLookup(id, userId, completeEncyclopediaLookup, downloadCitationPage);
+  } catch (error) {
+    if (error instanceof LookupError) {
+      return errorResponse(error.code, error.message, error.status);
+    }
+    log.error({ err: error, captureId: id }, "encyclopedia lookup failed");
+    return errorResponse("LOOKUP_FAILED", "the lookup could not be finished", 500);
+  }
+
+  try {
+    return Response.json(await getCapture(userId, id));
+  } catch (error) {
+    log.error({ err: error, captureId: id }, "encyclopedia lookup read failed");
+    return errorResponse("LOOKUP_FAILED", "the lookup could not be finished", 500);
+  }
+}
