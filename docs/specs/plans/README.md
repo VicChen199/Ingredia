@@ -9,3 +9,4 @@ Working plans for a track. A plan is the session's map of the work. The spec is 
 | [signature-category-rows](signature-category-rows.md) | Seed rows added for frozen meals, chips, candy, skincare, cleaners, and lipstick. Builds on the inventory |
 | [encyclopedia-miss-backfill](encyclopedia-miss-backfill.md) | Background fill-in for label tokens the alias match left unknown |
 | [encyclopedia-lookup-in-request](encyclopedia-lookup-in-request.md) | Lookup runs inside the POST and returns the finished capture |
+| [encyclopedia-lookup-in-process-202](encyclopedia-lookup-in-process-202.md) | Claim returns 202; lookup keeps running in the web process; Analyze polls |
