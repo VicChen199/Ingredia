@@ -9,7 +9,7 @@ A scan can leave a real ingredient `unknown` because the encyclopedia has no ali
 
 ## Where it lives
 
-- `apps/web/app/api/captures/[id]/lookup/route.ts` — the HTTP endpoint. It claims the capture, runs the lookup, and returns the finished capture.
+- `apps/web/app/api/captures/[id]/lookup/route.ts` — the HTTP endpoint. It claims the capture, schedules the lookup with `after()` in the web process, and returns `202` while that lookup runs. This route exports `maxDuration` of 120.
 - `packages/domain/src/encyclopedia-lookup.ts` — the claim, the alias link, the reply checks, the citation-address check, the preference-flag catalog read, and the row writes. `normalize` stays in `packages/domain/src/process.ts`.
 - `packages/services/src/encyclopedia-lookup.ts` — `completeEncyclopediaLookup` and `downloadCitationPage`. The route injects them. Domain does not import services.
 - `packages/domain/src/capture-read.ts` — `lookupStatus` and `lookupStartedAt` on the capture read.
@@ -26,13 +26,15 @@ A body that is non-empty after trimming returns `400` `LOOKUP_BODY_NOT_ALLOWED`.
 
 A parsed capture with no `unknown` items returns `200` `{ "lookupStatus": "idle" }`. The row is not changed and the model is not called. `ambiguous` items are not misses.
 
-Otherwise `claimEncyclopediaLookup` claims the capture with `updateMany`: status `parsed`, owned by the caller, and either `lookupStatus` is not `running` or `lookupStartedAt` is at least 3 minutes old. The claim sets `lookupStatus` to `running` and `lookupStartedAt` to the claim time. A lost claim returns `409` `LOOKUP_IN_PROGRESS`. A second press while that timestamp is less than 3 minutes old returns the same `409`. A press after `finished`, when unknown items remain, claims again. A press while `running` and the timestamp is at least 3 minutes old reclaims the row.
+Otherwise `claimEncyclopediaLookup` claims the capture with `updateMany`: status `parsed`, owned by the caller, and either `lookupStatus` is not `running` or `lookupStartedAt` is at least 90 seconds (one and a half minutes) old. The claim sets `lookupStatus` to `running` and `lookupStartedAt` to the claim time. A lost claim returns `409` `LOOKUP_IN_PROGRESS`. A second press while that timestamp is less than 90 seconds old returns the same `409`. A press after `finished`, when unknown items remain, claims again. A press while `running` and the timestamp is at least 90 seconds old reclaims the row.
 
-The route then calls `runEncyclopediaLookup(captureId, userId, completeEncyclopediaLookup, downloadCitationPage)` and returns `getCapture` at `200`. The body is the capture object from [capture read](read.md), including `lookupStatus` and `lookupStartedAt`. `lookupStatus` is `finished`. Dropped tokens stay `unknown` with `ingredient: null`. `sourceQuote` is not in the body.
+This route exports `maxDuration` of 120 seconds. A host that limits the invocation then gives `after()` time for a 45-second model attempt, one 10-second wait after HTTP 429, a 45-second retry, and the citation downloads. Other routes do not set `maxDuration`.
 
-On every exit for a capture that user owns, including a thrown error, the runner sets `lookupStatus` to `finished`. A `userId` that does not own the capture writes nothing and does not change the owner's `lookupStatus`. A throw that escapes the runner, and a throw from `getCapture` after the finish write, both return `500` `LOOKUP_FAILED` with message `the lookup could not be finished`. The claim is not reverted. The client does not see `CaptureReadError`.
+On a successful claim the route registers `after(() => runEncyclopediaLookup(captureId, userId, completeEncyclopediaLookup, downloadCitationPage))` and returns `202` `{ "lookupStatus": "running" }`. It does not return the capture and it does not call `getCapture`. The callback keeps running in the web process after the response. A thrown error inside that callback is logged. The route does not call `enqueue`. Dropped tokens stay `unknown` with `ingredient: null`. `sourceQuote` is not in the detail body.
 
-A page HTTP 500, a download timeout, a refused URL, a page that does not name the ingredient, and no lookup model URL are finished runs: `200` and the capture, with those tokens still `unknown`.
+On every exit for a capture that user owns, including a thrown error, the runner sets `lookupStatus` to `finished`. A `userId` that does not own the capture writes nothing and does not change the owner's `lookupStatus`. A throw from the scheduled run does not change the `202` already returned. The next `GET /api/captures/:id` shows `finished`. An unexpected throw before that response returns `500` `LOOKUP_FAILED` with message `the lookup could not be started`. The claim is not reverted. The client does not see `CaptureReadError`.
+
+A page HTTP 500, a download timeout, a refused URL, a page that does not name the ingredient, and no lookup model URL are finished runs. The POST has already returned `202`. The next GET shows the capture, with those tokens still `unknown`.
 
 The runner reloads the capture by `{ id: captureId, userId }`. If it is missing, it returns. It reloads `unknown` items.
 
@@ -96,13 +98,15 @@ Reply shape:
 
 ### Screen
 
-`lookupStatus` and `lookupStartedAt` are on `GET /api/captures`, `GET /api/captures/:id`, and the finished lookup `200`. `lookupStatus` is `idle`, `running`, or `finished`. `lookupStartedAt` is an ISO string, or `null` when a lookup has not been claimed. The screen uses both to decide whether to show the lookup button. It does not poll. A dropped proposal stays `unknown` with `ingredient: null`. Evidence and regulatory rows in the response follow [evidence and regulatory status](../encyclopedia/evidence-and-regulatory.md). `sourceQuote` stays internal.
+`lookupStatus` and `lookupStartedAt` are on `GET /api/captures` and `GET /api/captures/:id`. `lookupStatus` is `idle`, `running`, or `finished`. `lookupStartedAt` is an ISO string, or `null` when a lookup has not been claimed. The lookup POST returns `{ "lookupStatus": "idle" }` or `{ "lookupStatus": "running" }`. It does not return the capture. A dropped proposal stays `unknown` with `ingredient: null`. Evidence and regulatory rows in the detail response follow [evidence and regulatory status](../encyclopedia/evidence-and-regulatory.md). `sourceQuote` stays internal.
 
-Analyze remains one press followed by one detail fetch. It does not start a lookup. Once a parsed capture is loaded, **Look up unknown ingredients** appears if any item is `unknown` and `lookupStatus` is `idle` or `finished`. Matched and ambiguous items alone do not show the button. A `running` capture hides it until `lookupStartedAt` is at least 3 minutes old; a local timer restores it so the user can reclaim the lookup. Opening a running capture sends no lookup request or additional GET.
+Analyze remains one press followed by one detail fetch. It does not start a lookup. Once a parsed capture is loaded, **Look up unknown ingredients** appears if any item is `unknown` and `lookupStatus` is `idle` or `finished`. Matched and ambiguous items alone do not show the button. A `running` capture hides it until `lookupStartedAt` is at least 90 seconds old; a local timer restores it so the user can reclaim the lookup.
 
-Pressing the button sends `POST /api/captures/:id/lookup` with no body and replaces the button with **Looking up ingredients…** for the duration of that request. A `200` capture with `lookupStatus: "finished"` replaces the displayed capture directly, without a follow-up GET. New matches use the existing name, profile summary, and evidence display. Each regulatory entry displays one line with `jurisdiction`, `statusText`, and `authority` in API order. The authority is linked only when `sourceUrl` is http(s). `sourceQuote` is never rendered. A finished capture with unknown rows still displays **Not in encyclopedia** and offers the button again.
+While the selected capture's lookup is in flight, the screen polls `GET /api/captures/:id` every 2 seconds. It polls when that capture is `running` and still inside the 90-second window, and when that capture id is in the active poll set. The poll replaces the displayed capture when the id still matches. It stops when `lookupStatus` is `finished`, when the claim is 90 seconds old, when the selected capture changes, or when the panel unmounts. The stop condition is `finished`, not every item matched. Opening a running capture inside the window resumes polling and does not start a lookup. Selecting another capture, opening Favorites, and opening Preferences stay available during the lookup.
 
-A `200` `{ "lookupStatus": "idle" }` ends the wait without polling. A `409` `LOOKUP_IN_PROGRESS` hides the button without an error toast or polling; because the error response contains no claim timestamp, the screen uses the request time for its local 3-minute reclaim window. `500` `LOOKUP_FAILED` displays the error without interpreting the body as a capture or loading it again. A later capture load reads the server's finished state. A lookup response updates only its own capture if that capture is still displayed.
+Pressing the button sends `POST /api/captures/:id/lookup` with no body and replaces the button with **Looking up ingredients…** while that POST is in flight, while `lookupStatus` is `running` inside the 90-second window, or while that capture id is in the active poll set. A `202` marks the displayed capture `running`, using the request time until a detail GET supplies `lookupStartedAt`, and starts polling. New matches use the existing name, profile summary, and evidence display. Each regulatory entry displays one line with `jurisdiction`, `statusText`, and `authority` in API order. The authority is linked only when `sourceUrl` is http(s). `sourceQuote` is never rendered. A finished capture with unknown rows still displays **Not in encyclopedia** and offers the button again.
+
+A `200` `{ "lookupStatus": "idle" }` ends the wait and does not poll. A `409` `LOOKUP_IN_PROGRESS` hides the button without an error toast; because the error response contains no claim timestamp, the screen uses the request time for its local 90-second reclaim window and polls while that window is open. Three failed detail reads in a row show the error "Could not refresh the lookup." and stop the poll. The button stays hidden until the claim is 90 seconds old. `500` `LOOKUP_FAILED` displays the error without interpreting the body as a capture or loading it again. A later capture load reads the server's finished state. A detail response updates only its own capture if that capture is still displayed.
 
 ## Examples
 
@@ -112,12 +116,12 @@ A `200` `{ "lookupStatus": "idle" }` ends the wait without polling. A `409` `LOO
 | Another user's capture | `404` `CAPTURE_NOT_FOUND`. |
 | Status is `uploaded` | `409` `CAPTURE_NOT_PARSED`. The row stays `uploaded`. `fetch` is not called. |
 | Parsed, and every item is `matched` or `ambiguous` | `200` `{ "lookupStatus": "idle" }`. The row stays `idle` and `lookupStartedAt` stays null. |
-| One `unknown` token, and the fetched evidence and regulatory pages each name the ingredient | `200` and the capture. `lookupStatus` is `finished`. The token is `matched`. The body has no `sourceQuote`. The stored quote is the page sentence, not text from the model. |
-| `lookupStatus` is `running` and `lookupStartedAt` is less than 3 minutes ago | `409` `LOOKUP_IN_PROGRESS`. `fetch` is not called. |
+| One `unknown` token, and the fetched evidence and regulatory pages each name the ingredient | `202` `{ "lookupStatus": "running" }`. After the run, GET shows `lookupStatus` `finished` and the token `matched`. The body has no `sourceQuote`. The stored quote is the page sentence, not text from the model. |
+| `lookupStatus` is `running` and `lookupStartedAt` is less than 90 seconds ago | `409` `LOOKUP_IN_PROGRESS`. `fetch` is not called. |
 | Non-empty body | `400` `LOOKUP_BODY_NOT_ALLOWED`. |
-| `running` and `lookupStartedAt` is older than 3 minutes | The claim succeeds. `200` and `lookupStatus` `finished`. |
-| `finished`, and an unknown item remains | Another lookup runs. `200` and the finished capture. |
-| The injected download throws | The runner sets `lookupStatus` to `finished`, then the route returns `500` `LOOKUP_FAILED`. |
+| `running` and `lookupStartedAt` is older than 90 seconds | The claim succeeds. `202` `{ "lookupStatus": "running" }`. After the run, GET shows `lookupStatus` `finished`. |
+| `finished`, and an unknown item remains | Another lookup is claimed. `202` `{ "lookupStatus": "running" }`. |
+| The injected download throws | The POST returns `202`. The runner sets `lookupStatus` to `finished`. The route does not return `500`. |
 | Evidence page does not name the ingredient | No ingredient row. The token stays `unknown`. |
 | Regulatory page does not name the ingredient, or `regulatory` omitted | Evidence is stored. No regulatory row. |
 | Evidence URL redirects once to an allowed page that names the ingredient | The token is `matched`. `sourceUrl` is the final URL. The quote is a sentence from that page. |
@@ -147,13 +151,14 @@ A `200` `{ "lookupStatus": "idle" }` ends the wait without polling. A `409` `LOO
 
 - `pnpm exec vitest run tests/integration/encyclopedia-lookup.test.ts tests/integration/capture-read.test.ts`
 - `pnpm test`, `pnpm typecheck`, and `pnpm build`.
-- With `pnpm dev` running, `POST /api/captures/<parsed-id>/lookup` with no body. A capture with no unknown items returns `{ "lookupStatus": "idle" }`. A capture with an unknown item returns the capture when the lookup finishes, with `lookupStatus` `finished`. An unsigned request returns `401`.
-- In a browser, analyze a label with a known and an unknown ingredient. Confirm one process POST and one detail GET, no automatic lookup, and **Not in encyclopedia** on the unknown row. Press the lookup button once with a stubbed completion: confirm the waiting text during the POST, then a new match with its profile, sources, and regulatory line. Confirm dropped tokens stay unknown and the lookup button returns. Confirm no follow-up GET or polling, and no lookup button when all rows are matched or ambiguous.
-- Open a capture whose detail already says `running`: confirm no polling or automatic lookup, and that the button returns at the 3-minute timestamp. Confirm `409` hides the button without a failure toast, `200` idle does not poll, and `500` displays its error without replacing the capture.
+- With `pnpm dev` running, `POST /api/captures/<parsed-id>/lookup` with no body. A capture with no unknown items returns `{ "lookupStatus": "idle" }`. A capture with an unknown item returns `202` `{ "lookupStatus": "running" }` before the run finishes. An unsigned request returns `401`. A later GET of that capture returns `lookupStatus` `finished` when the run has exited.
+- In a browser, analyze a label with a known and an unknown ingredient. Confirm one process POST and one detail GET, no automatic lookup, and **Not in encyclopedia** on the unknown row. Press the lookup button once with a stubbed completion: confirm **Looking up ingredients…**, switch to another capture or open Favorites, then return and confirm the finished breakdown. Confirm dropped tokens stay unknown and the lookup button returns. Confirm no lookup button when all rows are matched or ambiguous.
+- Open a capture whose detail already says `running`: confirm polling and no automatic lookup, and that the button returns when `lookupStartedAt` is 90 seconds old. Confirm `409` hides the button without a failure toast, `200` idle does not poll, and `500` displays its error without replacing the capture.
 
 ## Constraints & decisions
 
-- The lookup runs inside the web request, the same way label cleanup does. It does not use the queue, and it does not add a worker handler. [ADR-0014](../../adr/0014-llm-label-cleanup.md) still governs label cleanup only.
+- The lookup continues with `after()` in the web process. It does not use the jobs queue, and it does not add a worker handler. [ADR-0014](../../adr/0014-llm-label-cleanup.md) still governs label cleanup only. A crash or deploy while a lookup is running leaves `lookupStatus` at `running` until the 90-second reclaim; the next press reclaims it.
+- This route exports `maxDuration` of 120. Other routes keep the platform default.
 - `POST /api/captures/:id/process` is unchanged. It does not start this lookup.
 - `ambiguous` items are not sent to the model.
 - A kept miss becomes a global encyclopedia ingredient. The next scan matches it through the alias.
@@ -165,4 +170,4 @@ A `200` `{ "lookupStatus": "idle" }` ends the wait without polling. A `409` `LOO
 
 ## Out of scope
 
-Automatic lookup after Analyze and background polling. Capture read owns the response fields this route returns. Label cleanup owns the ingredient-list model call. The queue and the worker are unchanged. Seeding `PreferenceFlag` and enabling or disabling a user's preferences are unchanged.
+Automatic lookup after Analyze. WebSockets and server-sent events. A separate worker container, a queue message, and `enqueue`. Capture read owns the GET fields. Label cleanup owns the ingredient-list model call. Seeding `PreferenceFlag` and enabling or disabling a user's preferences are unchanged.

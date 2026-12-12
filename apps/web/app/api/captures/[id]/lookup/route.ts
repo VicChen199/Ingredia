@@ -1,8 +1,8 @@
+import { after } from "next/server";
 import { currentUserId } from "@project/auth";
 import {
   LookupError,
   claimEncyclopediaLookup,
-  getCapture,
   readEncyclopediaLookupTarget,
   runEncyclopediaLookup,
 } from "@project/domain";
@@ -10,6 +10,7 @@ import { log } from "@project/log";
 import { completeEncyclopediaLookup, downloadCitationPage } from "@project/services";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 120;
 
 type RouteContext = { params: Promise<{ id: string }> };
 
@@ -41,20 +42,21 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     }
     const claimed = await claimEncyclopediaLookup(id, userId);
     if (!claimed) throw new LookupError("LOOKUP_IN_PROGRESS", 409, "a lookup is already running");
-    await runEncyclopediaLookup(id, userId, completeEncyclopediaLookup, downloadCitationPage);
+    after(() =>
+      runEncyclopediaLookup(id, userId, completeEncyclopediaLookup, downloadCitationPage).catch(
+        (error: unknown) => {
+          log.error({ err: error, captureId: id }, "encyclopedia lookup failed");
+        },
+      ),
+    );
   } catch (error) {
     if (error instanceof LookupError) {
       log.info({ captureId: id, code: error.code }, "lookup: refused");
       return errorResponse(error.code, error.message, error.status);
     }
     log.error({ err: error, captureId: id }, "encyclopedia lookup failed");
-    return errorResponse("LOOKUP_FAILED", "the lookup could not be finished", 500);
+    return errorResponse("LOOKUP_FAILED", "the lookup could not be started", 500);
   }
 
-  try {
-    return Response.json(await getCapture(userId, id));
-  } catch (error) {
-    log.error({ err: error, captureId: id }, "encyclopedia lookup read failed");
-    return errorResponse("LOOKUP_FAILED", "the lookup could not be finished", 500);
-  }
+  return Response.json({ lookupStatus: "running" }, { status: 202 });
 }

@@ -10,7 +10,34 @@ import {
 } from "./ingredient-sources";
 import { FavoriteButton } from "./favorites/favorite-button";
 
-const LOOKUP_STALE_MS = 3 * 60 * 1000;
+const LOOKUP_STALE_MS = 90_000;
+const LOOKUP_POLL_MS = 2_000;
+const LOOKUP_POLL_FAILURES = 3;
+
+function lookupWithinWindow(
+  capture: { lookupStatus: string; lookupStartedAt: string | null },
+  now: number,
+): boolean {
+  if (capture.lookupStatus !== "running") return false;
+  if (!capture.lookupStartedAt) return true;
+  const started = Date.parse(capture.lookupStartedAt);
+  if (Number.isNaN(started)) return true;
+  return now < started + LOOKUP_STALE_MS;
+}
+
+function withoutId(current: Set<string>, id: string): Set<string> {
+  if (!current.has(id)) return current;
+  const next = new Set(current);
+  next.delete(id);
+  return next;
+}
+
+function withId(current: Set<string>, id: string): Set<string> {
+  if (current.has(id)) return current;
+  const next = new Set(current);
+  next.add(id);
+  return next;
+}
 
 export interface CaptureSummary {
   id: string;
@@ -91,6 +118,8 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [pendingLookups, setPendingLookups] = useState<Set<string>>(() => new Set());
+  const [pollingIds, setPollingIds] = useState<Set<string>>(() => new Set());
+  const [pollGaveUp, setPollGaveUp] = useState<Set<string>>(() => new Set());
   const [lookupNow, setLookupNow] = useState(Date.now);
   const [ingredientText, setIngredientText] = useState("");
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
@@ -156,29 +185,110 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
     }
   }, [selectedCaptureId, fetchCaptureDetail]);
 
-  // Restore reclaim locally at the claim's expiry; no network polling.
+  // Restore the lookup button when the claim window ends, and stop polling then.
   useEffect(() => {
     const now = Date.now();
     setLookupNow(now);
     if (selectedCapture?.lookupStatus !== "running" || !selectedCapture.lookupStartedAt) return;
     const remaining = Date.parse(selectedCapture.lookupStartedAt) + LOOKUP_STALE_MS - now;
-    if (remaining <= 0) return;
-    const timer = window.setTimeout(() => setLookupNow(Date.now()), remaining);
+    const captureId = selectedCapture.id;
+    if (remaining <= 0) {
+      setPollingIds((current) => withoutId(current, captureId));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setLookupNow(Date.now());
+      setPollingIds((current) => withoutId(current, captureId));
+    }, remaining);
     return () => window.clearTimeout(timer);
   }, [selectedCapture?.id, selectedCapture?.lookupStatus, selectedCapture?.lookupStartedAt]);
 
-  const lookingUp = selectedCaptureId !== null && pendingLookups.has(selectedCaptureId);
-  const lookupRunning = selectedCapture?.lookupStatus === "running" && (
-    selectedCapture.lookupStartedAt === null ||
-    lookupNow < Date.parse(selectedCapture.lookupStartedAt) + LOOKUP_STALE_MS
-  );
+  const selectedStatus = selectedCapture?.lookupStatus;
+  const selectedStartedAt = selectedCapture?.lookupStartedAt ?? null;
+  const selectedDetailId = selectedCapture?.id;
+
+  useEffect(() => {
+    const id = selectedCaptureId;
+    if (!id || selectedDetailId !== id) return;
+    if (selectedStatus === "finished") {
+      if (pollingIds.has(id)) setPollingIds((current) => withoutId(current, id));
+      if (pollGaveUp.has(id)) setPollGaveUp((current) => withoutId(current, id));
+      return;
+    }
+    if (pollGaveUp.has(id) && !pollingIds.has(id)) return;
+    const started = selectedStartedAt ? Date.parse(selectedStartedAt) : Number.NaN;
+    const withinWindow = selectedStatus === "running" && (
+      !selectedStartedAt || Number.isNaN(started) || lookupNow < started + LOOKUP_STALE_MS
+    );
+    if (!withinWindow && !pollingIds.has(id)) return;
+
+    let cancelled = false;
+    let failures = 0;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        if (cancelled) return;
+        try {
+          const res = await fetch(`/api/captures/${encodeURIComponent(id)}`, {
+            headers: { Accept: "application/json" },
+            cache: "no-store",
+          });
+          if (!res.ok) throw new Error(`Failed to refresh lookup (${res.status})`);
+          const data = (await res.json()) as CaptureDetail;
+          if (cancelled || data.id !== id) return;
+          failures = 0;
+          setSelectedCapture((current) => current?.id === id ? data : current);
+          if (data.lookupStatus === "finished") {
+            setPollingIds((current) => withoutId(current, id));
+            setPollGaveUp((current) => withoutId(current, id));
+          }
+        } catch {
+          if (cancelled) return;
+          failures += 1;
+          if (failures < LOOKUP_POLL_FAILURES) return;
+          cancelled = true;
+          setPollingIds((current) => withoutId(current, id));
+          setPollGaveUp((current) => withId(current, id));
+          setToast({ message: "Could not refresh the lookup.", type: "error" });
+        }
+      })();
+    }, LOOKUP_POLL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    selectedCaptureId,
+    selectedDetailId,
+    selectedStatus,
+    selectedStartedAt,
+    lookupNow,
+    pollingIds,
+    pollGaveUp,
+  ]);
+
+  const postInFlight = selectedCaptureId !== null && pendingLookups.has(selectedCaptureId);
+  const pollingThis = selectedCaptureId !== null && pollingIds.has(selectedCaptureId);
+  const lookupRunning = selectedCapture !== null
+    && selectedCapture.id === selectedCaptureId
+    && lookupWithinWindow(selectedCapture, lookupNow);
+  const showLookupWait = selectedCapture?.lookupStatus !== "finished"
+    && (postInFlight || lookupRunning || pollingThis);
   const canLookup = selectedCapture?.id === selectedCaptureId &&
     selectedCapture?.status === "parsed" &&
     selectedCapture.items.some((item) => item.matchStatus === "unknown") &&
-    !lookupRunning && !loadingDetail && !analyzing;
+    !showLookupWait && !loadingDetail && !analyzing;
+
+  const watchLookup = (id: string, requestedAt: string) => {
+    setSelectedCapture((current) => current?.id === id ? {
+      ...current, lookupStatus: "running", lookupStartedAt: requestedAt,
+    } : current);
+    setPollGaveUp((current) => withoutId(current, id));
+    setPollingIds((current) => withId(current, id));
+  };
 
   const handleLookup = async () => {
-    if (!selectedCaptureId || !canLookup || lookingUp) return;
+    if (!selectedCaptureId || !canLookup || postInFlight) return;
     const id = selectedCaptureId;
     const requestedAt = new Date().toISOString();
     console.info("[lookup] button clicked", {
@@ -200,25 +310,20 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
         } | null;
         if (res.status === 409 && body?.error?.code === "LOOKUP_IN_PROGRESS") {
           // A race response has no claim time; wait from this request before reclaiming.
-          setSelectedCapture((current) => current?.id === id ? {
-            ...current, lookupStatus: "running", lookupStartedAt: requestedAt,
-          } : current);
+          watchLookup(id, requestedAt);
           return;
         }
         throw new Error(body?.error?.message ?? `Ingredient lookup failed (${res.status})`);
       }
-      const result = (await res.json()) as CaptureDetail | { lookupStatus: "idle" };
-      if (result.lookupStatus === "finished" && result.id === id) {
-        console.info("[lookup] response", {
-          captureId: id,
-          matched: result.items.filter((item) => item.matchStatus === "matched").map((item) => item.rawToken),
-          stillUnknown: result.items.filter((item) => item.matchStatus === "unknown").map((item) => item.rawToken),
-        });
-        setSelectedCapture((current) => current?.id === id ? result : current);
+      const result = (await res.json()) as { lookupStatus?: string };
+      if (result.lookupStatus === "running") {
+        console.info("[lookup] response", { captureId: id, lookupStatus: "running" });
+        watchLookup(id, requestedAt);
       } else if (result.lookupStatus === "idle") {
         console.info("[lookup] response", { captureId: id, lookupStatus: "idle" });
+        setPollingIds((current) => withoutId(current, id));
       } else {
-        throw new Error("The lookup did not return a finished capture.");
+        throw new Error("The lookup did not start.");
       }
     } catch (err) {
       setToast({
@@ -226,11 +331,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
         type: "error",
       });
     } finally {
-      setPendingLookups((current) => {
-        const next = new Set(current);
-        next.delete(id);
-        return next;
-      });
+      setPendingLookups((current) => withoutId(current, id));
     }
   };
 
@@ -348,7 +449,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
           {selectedCaptureId && <FavoriteButton captureId={selectedCaptureId} label={fileName || "selected capture"} disabled={loadingDetail} />}
           <button
             type="button"
-            disabled={analyzing || lookingUp || loadingDetail || !selectedCaptureId}
+            disabled={analyzing || loadingDetail || !selectedCaptureId}
             onClick={() => void handleAnalyze()}
             className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-white bg-white px-4 py-2 text-sm font-bold text-forest shadow-sm transition-all duration-150 hover:-translate-y-0.5 hover:scale-[1.02] hover:bg-ivory hover:shadow-md active:translate-y-0 active:scale-[0.98] active:shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:pointer-events-none disabled:opacity-50 motion-reduce:transform-none"
           >
@@ -484,7 +585,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
           </div>
 
           <div aria-live="polite">
-            {lookingUp ? (
+            {showLookupWait ? (
               <p role="status" className="text-sm text-white">Looking up ingredients…</p>
             ) : canLookup && (
               <button
