@@ -18,6 +18,7 @@ All exports come from `src/index.ts` (`@project/db`):
 |---|---|
 | `prisma` | The singleton PrismaClient. One per process — cached in a global to survive hot reloads. |
 | `LOCAL_DEV_URL` | The default dev database URL (`postgresql://postgres:postgres@127.0.0.1:5433/postgres`). |
+| `normalize` | Alias key: lowercase, ASCII-folded, punctuation removed, whitespace collapsed. |
 
 The migration runner is available at a separate export to keep it out of the
 web bundle (web apps never run migrations):

@@ -1,13 +1,21 @@
 // The background worker. Polls the jobs queue and processes messages.
-// Boilerplate — minimal polling skeleton that logs received messages and
-// discards them. Example branches add typed handlers (thumbnail generation,
-// etc.) by matching on message.type and calling handle functions.
+// encyclopedia-lookup fills unknown capture items. Any other message type
+// is logged and discarded.
 import { queueClient, decodeJobMessage, type JobMessage } from "@project/services";
 import { log } from "@project/log";
+import { runEncyclopediaLookup } from "./encyclopedia-lookup";
 
 const POLL_MS = 2000;
 
 async function handle(msg: JobMessage): Promise<void> {
+  if (msg.type === "encyclopedia-lookup") {
+    if (typeof msg.captureId === "string" && typeof msg.userId === "string") {
+      await runEncyclopediaLookup(msg.captureId, msg.userId);
+    } else {
+      log.error({ keys: Object.keys(msg) }, "encyclopedia lookup message missing captureId or userId");
+    }
+    return;
+  }
   log.warn({ type: msg.type, keys: Object.keys(msg) }, "worker: unhandled message type — discarding");
 }
 

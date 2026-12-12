@@ -22,6 +22,13 @@ export {
 } from "./favorites";
 export type { FavoriteView } from "./favorites";
 export {
+  LookupError,
+  claimEncyclopediaLookup,
+  revertEncyclopediaLookupClaim,
+  type LookupStart,
+  type RunningClaim,
+} from "./encyclopedia-lookup";
+export {
   MAX_PROCESS_TEXT_LENGTH,
   ProcessError,
   cleanOcrText,

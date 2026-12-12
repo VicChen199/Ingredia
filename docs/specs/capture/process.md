@@ -17,7 +17,8 @@ favorites have something to show.
   mapping, and wiring the image reader and label cleaner into processing.
 - `packages/domain/src/process.ts` — request validation, choosing pasted text
   vs. the image reader, the cleanup fallback, tokenizing,
-  normalizing, alias matching, and the Capture/CaptureItem writes.
+  alias matching, and the Capture/CaptureItem writes. It re-exports `normalize`.
+- `packages/db/src/normalize.ts` — the alias key shared with encyclopedia lookup.
 - `packages/services/src/ocr.ts` — the OCR seam: Azure AI Document
   Intelligence when configured, a fixed sample label otherwise.
 - `packages/services/src/storage.ts` — `downloadAttachment` reads the image.
@@ -111,7 +112,9 @@ text. `sort_order` is the token's 0-based position.
 
 **Normalizing.** A token is lowercased, ASCII-folded (accents removed),
 punctuation is removed, and runs of whitespace collapse to one space — the same
-form stored in `IngredientAlias.normalized`.
+form stored in `IngredientAlias.normalized`. The function is `normalize` in
+`packages/db`. The domain package re-exports it so the worker and the matcher
+share one implementation.
 
 **Matching.** The normalized token is compared exactly against
 `IngredientAlias.normalized`, counting distinct ingredients:
