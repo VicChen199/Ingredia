@@ -27,7 +27,15 @@ on every branch, for every feature.
 - `/analyze` renders the ingredient analysis and OCR scanning panel for signed-in users in the
   main content pane. Users select a photo from their captures and click Analyze to trigger OCR
   and ingredient processing, displaying the selected picture alongside a dedicated text box
-  showing the raw extracted label text and matched ingredient flags. Unauthenticated visits to
+  showing the raw extracted label text and matched ingredient flags. Analyze makes one process
+  request and one detail fetch; it does not start an encyclopedia lookup. Parsed captures with
+  unknown ingredients offer `Look up unknown ingredients`. A lookup in progress displays
+  `Looking up ingredients…` and refetches detail every 3 seconds, including when opening a
+  running capture. Polling stops on `finished`, 401, or 404; after 3 minutes still running,
+  the lookup button returns to allow reclaim. Finished results display names, profile summaries,
+  sources, and regulatory jurisdiction, status, and authority in API order, with http(s)
+  authority links. Remaining unknowns retain `Not in encyclopedia` and allow another lookup.
+  See [encyclopedia lookup](capture/encyclopedia-lookup.md). Unauthenticated visits to
   `/analyze` redirect to `/login`.
 
 ## Ingredient breakdown ordering

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { orderIngredientBreakdown } from "./ingredient-order";
 import { IngredientSources, type IngredientEvidence } from "./ingredient-sources";
 import { FavoriteButton } from "./favorites/favorite-button";
@@ -9,6 +9,7 @@ export interface CaptureSummary {
   id: string;
   source: string;
   status: string;
+  lookupStatus: "idle" | "running" | "finished";
   blobName: string | null;
   rawText: string | null;
   createdAt: string;
@@ -30,6 +31,13 @@ export interface CaptureItemDetail {
       summary: string;
     } | null;
     evidence: IngredientEvidence[];
+    regulatoryStatuses: Array<{
+      jurisdiction: string;
+      statusText: string;
+      authority: string;
+      sourceUrl: string;
+      asOfDate: string;
+    }>;
     flags: Array<{
       id: string;
       code: string;
@@ -71,6 +79,15 @@ function formatDateTime(isoString: string) {
   };
 }
 
+function regulatorySource(sourceUrl: string): string | null {
+  try {
+    const url = new URL(sourceUrl);
+    return url.protocol === "http:" || url.protocol === "https:" ? sourceUrl : null;
+  } catch {
+    return null;
+  }
+}
+
 export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
   const [captures, setCaptures] = useState<CaptureSummary[]>([]);
   const [selectedCaptureId, setSelectedCaptureId] = useState<string | null>(
@@ -80,6 +97,11 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
   const [loadingCaptures, setLoadingCaptures] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [requestingLookup, setRequestingLookup] = useState(false);
+  const [lookupRetryAvailable, setLookupRetryAvailable] = useState(false);
+  const [lookupAttempt, setLookupAttempt] = useState(0);
+  const selectedIdRef = useRef(selectedCaptureId);
+  selectedIdRef.current = selectedCaptureId;
   const [ingredientText, setIngredientText] = useState("");
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
 
@@ -114,35 +136,104 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
   }, [fetchCaptures]);
 
   // 2. Fetch details for the selected capture
-  const fetchCaptureDetail = useCallback(async (id: string) => {
-    setLoadingDetail(true);
+  const fetchCaptureDetail = useCallback(async (id: string, options?: {
+    signal?: AbortSignal;
+    background?: boolean;
+    onUnavailable?: () => void;
+  }) => {
+    const isCurrent = () => !options?.signal?.aborted && selectedIdRef.current === id;
+    if (!options?.background) setLoadingDetail(true);
     try {
       const res = await fetch(`/api/captures/${encodeURIComponent(id)}`, {
         headers: { Accept: "application/json" },
+        signal: options?.signal,
+        cache: "no-store",
       });
+      if (!isCurrent()) return null;
+      if (res.status === 401 || res.status === 404) options?.onUnavailable?.();
       if (!res.ok) throw new Error(`Failed to load capture details (${res.status})`);
       const data = (await res.json()) as CaptureDetail;
+      if (!isCurrent()) return null;
       setSelectedCapture(data);
-      return true;
+      return data;
     } catch (err) {
-      setToast({
+      if (isCurrent()) setToast({
         message: err instanceof Error ? err.message : "Unable to load capture detail",
         type: "error",
       });
-      return false;
+      return null;
     } finally {
-      setLoadingDetail(false);
+      if (!options?.background && isCurrent()) setLoadingDetail(false);
     }
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
     setIngredientText("");
+    setSelectedCapture(null);
     if (selectedCaptureId) {
-      void fetchCaptureDetail(selectedCaptureId);
-    } else {
-      setSelectedCapture(null);
+      void fetchCaptureDetail(selectedCaptureId, { signal: controller.signal });
     }
+    return () => controller.abort();
   }, [selectedCaptureId, fetchCaptureDetail]);
+
+  const lookupCaptureId = selectedCapture?.id;
+  const lookupStatus = selectedCapture?.lookupStatus;
+  useEffect(() => {
+    setLookupRetryAvailable(false);
+    if (!lookupCaptureId || lookupCaptureId !== selectedCaptureId || lookupStatus !== "running") return;
+
+    const controller = new AbortController();
+    let stopped = false;
+    let fetching = false;
+    const reclaimTimer = setTimeout(() => setLookupRetryAvailable(true), 3 * 60 * 1000);
+    const pollTimer = setInterval(() => {
+      if (stopped || fetching) return;
+      fetching = true;
+      void fetchCaptureDetail(lookupCaptureId, {
+        signal: controller.signal,
+        background: true,
+        onUnavailable: () => {
+          stopped = true;
+          clearInterval(pollTimer);
+          clearTimeout(reclaimTimer);
+          setSelectedCapture(null);
+        },
+      }).finally(() => { fetching = false; });
+    }, 3000);
+    return () => {
+      controller.abort();
+      clearInterval(pollTimer);
+      clearTimeout(reclaimTimer);
+    };
+  }, [lookupCaptureId, lookupStatus, selectedCaptureId, lookupAttempt, fetchCaptureDetail]);
+
+  const handleLookup = async () => {
+    if (!selectedCaptureId || requestingLookup) return;
+    const id = selectedCaptureId;
+    setRequestingLookup(true);
+    setToast(null);
+    try {
+      const res = await fetch(`/api/captures/${encodeURIComponent(id)}/lookup`, { method: "POST" });
+      const body = await res.json() as { lookupStatus?: string; error?: { code?: string; message?: string } };
+      if (selectedIdRef.current !== id) return;
+      if (res.status === 202 || (res.status === 409 && body.error?.code === "LOOKUP_IN_PROGRESS")) {
+        setSelectedCapture((capture) => capture?.id === id ? { ...capture, lookupStatus: "running" } : capture);
+        setLookupAttempt((attempt) => attempt + 1);
+      } else if (res.status === 200 && body.lookupStatus === "idle") {
+        setSelectedCapture((capture) => capture?.id === id ? { ...capture, lookupStatus: "idle" } : capture);
+      } else {
+        throw new Error(body.error?.message ?? `Ingredient lookup failed (${res.status})`);
+      }
+    } catch (err) {
+      if (selectedIdRef.current === id) setToast({
+        message: err instanceof Error ? err.message : "Unable to look up ingredients",
+        type: "error",
+      });
+    } finally {
+      setRequestingLookup(false);
+    }
+  };
 
   // 3. Trigger Scanning and OCR processing
   const handleAnalyze = async () => {
@@ -397,6 +488,20 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
             </span>
           </div>
 
+          <div aria-live="polite">
+            {selectedCapture.lookupStatus === "running" && !lookupRetryAvailable ? (
+              <p role="status" className="text-sm text-white">Looking up ingredients…</p>
+            ) : selectedCapture.items.some((item) => item.matchStatus === "unknown") && (
+              <button
+                type="button"
+                disabled={requestingLookup}
+                onClick={() => void handleLookup()}
+                className="rounded-md bg-white px-4 py-2 text-sm font-bold text-forest shadow-sm hover:bg-ivory focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:opacity-50"
+              >
+                Look up unknown ingredients
+              </button>
+            )}
+          </div>
           {/* User Preference Alerts Banner */}
           {flaggedItems.length > 0 && (
             <div
@@ -459,6 +564,19 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
                               </p>
                             )}
                             <IngredientSources evidence={item.ingredient.evidence} />
+                            {item.ingredient.regulatoryStatuses.map((status, index) => {
+                              const source = regulatorySource(status.sourceUrl);
+                              return (
+                                <p key={index} className="mt-2 text-xs text-neutral-600">
+                                  {status.jurisdiction}: {status.statusText}{" · "}
+                                  {source ? (
+                                    <a href={source} className="rounded-xs text-forest underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-forest">
+                                      {status.authority}
+                                    </a>
+                                  ) : status.authority}
+                                </p>
+                              );
+                            })}
                           </div>
                         ) : (
                           <span className="text-neutral-400 italic">Not in encyclopedia</span>

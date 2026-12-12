@@ -12,6 +12,7 @@ A scan that does not match an alias leaves the token `unknown`. A second action 
 - `POST /api/captures/:id/lookup` — `apps/web/app/api/captures/[id]/lookup/route.ts`. Claims the capture and enqueues one job.
 - `packages/domain/src/encyclopedia-lookup.ts` — the claim and the revert. The worker does not import this package ([ADR-0009](../../adr/0009-domain-web-only.md)).
 - `packages/domain/src/capture-read.ts` — `lookupStatus` on capture reads.
+- `apps/web/components/analyze-panel.tsx` — lookup button, detail polling, and regulatory lines.
 - `apps/worker/src/encyclopedia-lookup.ts` — `runEncyclopediaLookup`. The queue loop in `apps/worker/src/index.ts` calls it for `encyclopedia-lookup` before discarding other message types.
 - `packages/db/src/normalize.ts` — the alias key shared with capture matching. Domain re-exports it.
 - `packages/db/prisma/schema.prisma` and `packages/db/prisma/migrations/0004_lookup_status.sql` — `lookup_status` and `lookup_started_at` on Capture.
@@ -97,6 +98,13 @@ After a parsed capture loads, if any item is `unknown` and `lookupStatus` is `id
 
 The button sends `POST /api/captures/:id/lookup` with no body. `202` replaces the button with `Looking up ingredients…` and calls `GET /api/captures/:id` every 3 seconds. `409` `LOOKUP_IN_PROGRESS` shows the same waiting text and polls. Opening a capture whose GET already says `running` starts that poll without another press. The poll stops when `lookupStatus` is `finished`, or the GET returns `401` or `404`. A `finished` capture with remaining `unknown` rows shows those rows as `Not in encyclopedia` and shows the button again. If the poll is still `running` after 3 minutes, the button is shown again so the reclaim POST can run. On `finished`, the screen redraws from that GET. Newly matched rows use the existing name, profile summary, and Sources block, plus one line per regulatory entry: `jurisdiction`, `statusText`, and `authority` linked when `sourceUrl` is http(s), in API order, without `sourceQuote`. `200` with `lookupStatus: "idle"` does not poll. Analyze itself stays one press and one detail fetch. It does not start the lookup and does not poll.
 
+The three-minute reclaim window starts when the screen first observes `running`, or receives
+`202` or `LOOKUP_IN_PROGRESS` from a lookup press. Capture reads omit `lookupStartedAt`, so
+opening an already-running capture starts a fresh observation window. Polls continue after
+the reclaim button appears. Changing captures or leaving the screen cancels polling and
+ignores stale responses; background refetches keep the current breakdown visible. A transient
+GET failure displays an error and polling continues. A terminal 401 or 404 clears the result.
+
 ## Examples
 
 | State / input | Behavior |
@@ -129,7 +137,14 @@ The button sends `POST /api/captures/:id/lookup` with no body. `202` replaces th
 - `pnpm exec vitest run tests/integration/encyclopedia-lookup.test.ts` and `tests/integration/capture-read.test.ts`.
 - `pnpm test`, `pnpm typecheck`, and `pnpm build`.
 - Tests never call Classroom or the network. `fetch` and `enqueue` are stubbed.
-- With the worker running, the screen drill is the Analyze check in the screen section above.
+- With the worker running, analyze a label with one known ingredient and one unknown. Without
+  another press, the unknown remains `Not in encyclopedia` and no lookup is started. Press
+  `Look up unknown ingredients` once: the waiting text appears, then a stubbed or already-known
+  completion redraws the match, profile, sources, and regulatory line. A dropped token stays
+  `Not in encyclopedia` and the button returns. A label with no unknowns never shows the button.
+- Open a running capture: it polls without a press. Confirm `LOOKUP_IN_PROGRESS` also waits
+  without an error, `finished` stops the poll, 401/404 stop and clear the result, and three
+  minutes still running restores the reclaim button. Switching captures cancels the old poll.
 
 ## Constraints & decisions
 
@@ -146,4 +161,4 @@ The button sends `POST /api/captures/:id/lookup` with no body. `202` replaces th
 
 ## Out of scope
 
-The Analyze button and polling are specified above and are not part of this route's implementation. Label cleanup, `POST /api/captures/:id/process`, preference flags, and editing an applied migration are unchanged.
+Label cleanup, `POST /api/captures/:id/process`, preference flags, and editing an applied migration are unchanged. The screen uses the existing lookup route and worker without changing their write rules. No component-test harness is added.
