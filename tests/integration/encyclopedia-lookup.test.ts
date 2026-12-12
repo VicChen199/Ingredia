@@ -51,7 +51,21 @@ vi.mock("../../packages/auth/src/index", () => ({
   },
 }));
 
-const [{ POST }, { GET }, db, domain, realLookup] = await Promise.all([
+const scheduledAfter = vi.hoisted(() => ({
+  tasks: [] as Array<() => unknown>,
+}));
+
+vi.mock("next/server", async () => {
+  const actual = await vi.importActual<Record<string, unknown>>("next/server");
+  return {
+    ...actual,
+    after(task: () => unknown) {
+      scheduledAfter.tasks.push(task);
+    },
+  };
+});
+
+const [{ POST, maxDuration }, { GET }, db, domain, realLookup] = await Promise.all([
   import("../../apps/web/app/api/captures/[id]/lookup/route"),
   import("../../apps/web/app/api/captures/[id]/route"),
   import("@project/db"),
@@ -170,6 +184,11 @@ function readDetail(captureId: string) {
   });
 }
 
+async function flushAfter() {
+  const tasks = scheduledAfter.tasks.splice(0);
+  for (const task of tasks) await task();
+}
+
 async function runLookup(captureId: string, userId = OWNER) {
   await domain.runEncyclopediaLookup(
     captureId,
@@ -190,6 +209,7 @@ afterAll(async () => {
 
 describe("POST /api/captures/:id/lookup", () => {
   beforeEach(() => {
+    scheduledAfter.tasks.length = 0;
     signedInUserId = OWNER;
     for (const key of ENV_KEYS) delete process.env[key];
     services.completeEncyclopediaLookup.mockReset();
@@ -277,9 +297,14 @@ describe("POST /api/captures/:id/lookup", () => {
     expect(row.lookupStatus).toBe("idle");
     expect(row.lookupStartedAt).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(scheduledAfter.tasks).toHaveLength(0);
   });
 
-  it("returns the finished capture for an unknown item and leaves an ambiguous item", async () => {
+  it("caps this route at 120 seconds", () => {
+    expect(maxDuration).toBe(120);
+  });
+
+  it("returns 202 and finishes the capture after the response", async () => {
     const capture = await createCapture({
       items: [
         { rawToken: "Niacinamide", matchStatus: "unknown" },
@@ -293,8 +318,18 @@ describe("POST /api/captures/:id/lookup", () => {
 
     const response = await lookupRequest(capture.id);
 
-    expect(response.status).toBe(200);
-    const body = await response.json();
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ lookupStatus: "running" });
+    const claimed = await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } });
+    expect(claimed.lookupStatus).toBe("running");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(scheduledAfter.tasks).toHaveLength(1);
+
+    await flushAfter();
+
+    const detail = await readDetail(capture.id);
+    expect(detail.status).toBe(200);
+    const body = await detail.json();
     expect(body.lookupStatus).toBe("finished");
     expect(body.lookupStartedAt).toEqual(expect.any(String));
     expect(body.items.map((item: { rawToken: string; matchStatus: string; ingredient: { displayName?: string } | null }) => [
@@ -312,14 +347,12 @@ describe("POST /api/captures/:id/lookup", () => {
     const modelCall = fetchMock.mock.calls.find((call) => String(call[0]).endsWith("/chat/completions"));
     const modelBody = JSON.parse(modelCall?.[1].body as string);
     expect(JSON.parse(modelBody.messages.at(-1).content).tokens).toEqual(["Niacinamide"]);
-    const after = await readDetail(capture.id);
-    expect(await after.json()).toMatchObject({ lookupStatus: "finished" });
   });
 
   it("returns 409 when a lookup is already inside the window", async () => {
     const capture = await createCapture({
       lookupStatus: "running",
-      lookupStartedAt: new Date(),
+      lookupStartedAt: new Date(Date.now() - 60_000),
       items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }],
     });
 
@@ -332,6 +365,7 @@ describe("POST /api/captures/:id/lookup", () => {
     const row = await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } });
     expect(row.lookupStatus).toBe("running");
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(scheduledAfter.tasks).toHaveLength(0);
   });
 
   it("rejects a non-empty body", async () => {
@@ -348,18 +382,21 @@ describe("POST /api/captures/:id/lookup", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("reclaims a running lookup older than 3 minutes", async () => {
+  it("reclaims a running lookup older than 90 seconds", async () => {
     const capture = await createCapture({
       lookupStatus: "running",
-      lookupStartedAt: new Date(Date.now() - 3 * 60 * 1000 - 5_000),
+      lookupStartedAt: new Date(Date.now() - 90_000 - 5_000),
       items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }],
     });
     stubFetch([proposal("Niacinamide")]);
 
     const response = await lookupRequest(capture.id);
 
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ lookupStatus: "running" });
+    await flushAfter();
+    const detail = await readDetail(capture.id);
+    expect(await detail.json()).toMatchObject({
       lookupStatus: "finished",
       items: [expect.objectContaining({ rawToken: "Niacinamide", matchStatus: "matched" })],
     });
@@ -375,13 +412,16 @@ describe("POST /api/captures/:id/lookup", () => {
 
     const response = await lookupRequest(capture.id);
 
-    expect(response.status).toBe(200);
-    const body = await response.json();
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ lookupStatus: "running" });
+    await flushAfter();
+    const detail = await readDetail(capture.id);
+    const body = await detail.json();
     expect(body.lookupStatus).toBe("finished");
     expect(body.items[0]).toMatchObject({ rawToken: "Niacinamide", matchStatus: "matched" });
   });
 
-  it("returns 500 when the lookup throws after finishing", async () => {
+  it("returns 202 when the scheduled lookup throws and leaves lookupStatus finished", async () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
     process.env.LLM_BASE_URL = "https://llm.example/v1";
     services.completeEncyclopediaLookup.mockResolvedValue([proposal("Niacinamide")]);
@@ -389,10 +429,11 @@ describe("POST /api/captures/:id/lookup", () => {
 
     const response = await lookupRequest(capture.id);
 
-    expect(response.status).toBe(500);
-    expect(await response.json()).toEqual({
-      error: { code: "LOOKUP_FAILED", message: "the lookup could not be finished" },
-    });
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ lookupStatus: "running" });
+    const claimed = await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } });
+    expect(claimed.lookupStatus).toBe("running");
+    await flushAfter();
     const row = await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } });
     expect(row.lookupStatus).toBe("finished");
     expect(await db.prisma.ingredient.count()).toBe(0);

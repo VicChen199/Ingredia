@@ -5,7 +5,7 @@ import { prisma } from "@project/db";
 import { log } from "@project/log";
 import { normalize } from "./process";
 
-const LOOKUP_STALE_MS = 3 * 60 * 1000;
+const LOOKUP_STALE_MS = 90_000;
 
 const ORIGINS = ["plant", "synthetic", "animal", "mineral", "mixed"] as const;
 const CLAIMS = ["safety", "function", "controversy"] as const;
