@@ -44,6 +44,12 @@ enum CaptureStatus {
   failed
 }
 
+enum LookupStatus {
+  idle
+  running
+  finished
+}
+
 enum MatchStatus {
   matched
   unknown
@@ -214,14 +220,16 @@ model RegulatoryStatus {
 }
 
 model Capture {
-  id        String        @id @default(cuid())
-  userId    String        @map("user_id")
-  source    CaptureSource
-  status    CaptureStatus
-  blobName  String?       @map("blob_name")
-  rawText   String?       @map("raw_text")
-  createdAt DateTime      @default(now()) @map("created_at")
-  updatedAt DateTime      @updatedAt @map("updated_at")
+  id              String        @id @default(cuid())
+  userId          String        @map("user_id")
+  source          CaptureSource
+  status          CaptureStatus
+  lookupStatus    LookupStatus  @default(idle) @map("lookup_status")
+  lookupStartedAt DateTime?     @map("lookup_started_at")
+  blobName        String?       @map("blob_name")
+  rawText         String?       @map("raw_text")
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
 
   user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   items     CaptureItem[]

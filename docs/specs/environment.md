@@ -29,10 +29,12 @@ Other knobs, all optional for local dev:
 
 ## Optional language-model configuration
 
-Label cleanup ([process](capture/process.md), ADR-0014) reads three optional
-server-only settings. For the Next.js development app, place them in the
-gitignored `apps/web/.env.local`. None has a default, and none is ever
-prefixed with `NEXT_PUBLIC_`.
+Label cleanup ([process](capture/process.md), ADR-0014) and encyclopedia
+lookup ([encyclopedia lookup](capture/encyclopedia-lookup.md)) read three
+optional server-only settings. For the Next.js development app, place them
+in the gitignored `apps/web/.env.local`. The lookup runs in the web process,
+so it reads that same file. None has a default, and none is ever prefixed
+with `NEXT_PUBLIC_`. Unset `LLM_BASE_URL` skips the model call.
 
 - `LLM_BASE_URL` — an OpenAI-compatible endpoint ending in `/v1`, such as the
   Classroom AI URL. Unset means no model call.
@@ -41,7 +43,8 @@ prefixed with `NEXT_PUBLIC_`.
 - `LLM_MODEL` — the model name, `generate` on Classroom AI.
 
 Compose does not forward these settings to containers. Restart the
-development server after editing environment values.
+development server after editing environment values. The lookup has no
+separate worker process to configure.
 
 ## Docker Compose
 
