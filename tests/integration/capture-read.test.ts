@@ -142,7 +142,7 @@ describe("capture reads", () => {
     expect(response.status).toBe(200);
     const view = await response.json();
     expect(view).toEqual({
-      id: "cap-1", source: "camera", status: "parsed", blobName: null,
+      id: "cap-1", source: "camera", status: "parsed", lookupStatus: "idle", blobName: null,
       rawText: "Wheat, mystery, collision", createdAt: expect.any(String), updatedAt: expect.any(String),
       items: [
         { sortOrder: 0, rawToken: "Wheat", ingredientId: "wheat", matchStatus: "matched", ingredient: {

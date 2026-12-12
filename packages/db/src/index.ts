@@ -2,4 +2,5 @@
 // Apps and other packages import from @project/db, never from @prisma/client directly.
 // The migration runner (applyMigrations) is available at @project/db/migrate.
 export { prisma, LOCAL_DEV_URL } from "./client";
-export { PrismaClient, CaptureSource, CaptureStatus } from "./generated/prisma";
+export { normalize } from "./normalize";
+export { PrismaClient, CaptureSource, CaptureStatus, LookupStatus } from "./generated/prisma";

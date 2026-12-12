@@ -2,9 +2,10 @@
 // alias matching, and CaptureItem writes. Behavior contract:
 // docs/specs/capture/process.md.
 import { z } from "zod";
-import { CaptureStatus, prisma } from "@project/db";
+import { CaptureStatus, normalize, prisma } from "@project/db";
 import { tokenize } from "./ingredient-text";
 export { tokenize } from "./ingredient-text";
+export { normalize };
 
 export const MAX_PROCESS_TEXT_LENGTH = 10_000;
 
@@ -39,18 +40,6 @@ export class ProcessError extends Error {
 // OCR wraps label lines mid-ingredient, so its line breaks are not separators.
 export function cleanOcrText(text: string): string {
   return text.replace(/\s*\r?\n\s*/g, " ").trim();
-}
-
-// Same form as IngredientAlias.normalized: lowercase, ASCII-folded,
-// punctuation removed, whitespace collapsed.
-export function normalize(token: string): string {
-  return token
-    .normalize("NFKD")
-    .replace(/[̀-ͯ]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 async function matchTokens(tokens: string[]): Promise<ProcessedItem[]> {

@@ -27,6 +27,7 @@ const captureReadSelect = {
   id: true,
   source: true,
   status: true,
+  lookupStatus: true,
   blobName: true,
   rawText: true,
   createdAt: true,

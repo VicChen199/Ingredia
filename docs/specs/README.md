@@ -40,6 +40,7 @@ Infrastructure specs stay at the top of `docs/specs/` because accepted ADRs cite
 | [upload](capture/upload.md) | feature | Store a label image and its Capture row |
 | [process](capture/process.md) | feature | Turn label text into matched ingredient lines |
 | [read](capture/read.md) | feature | List and inspect the signed-in user's captures |
+| [encyclopedia lookup](capture/encyclopedia-lookup.md) | feature | Look up unknown label tokens and store cited encyclopedia rows |
 | [favorites](capture/favorites.md) | feature | Favorite a capture the same user owns |
 
 ### Phases (`phases/`)

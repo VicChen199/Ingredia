@@ -40,6 +40,12 @@ prefixed with `NEXT_PUBLIC_`.
   not use it; setting it alone does not enable cleanup.
 - `LLM_MODEL` — the model name, `generate` on Classroom AI.
 
+The worker process reads the same three names when it looks up unknown
+ingredients ([encyclopedia lookup](capture/encyclopedia-lookup.md)).
+`apps/web/.env.local` is not loaded by the worker. Export `LLM_BASE_URL`,
+`OPENAI_API_KEY`, and `LLM_MODEL` in the shell before `pnpm dev` so the
+worker can see them.
+
 Compose does not forward these settings to containers. Restart the
 development server after editing environment values.
 

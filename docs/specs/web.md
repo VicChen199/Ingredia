@@ -49,6 +49,7 @@ This display-only behavior is defined in [breakdown order](capture/breakdown-ord
 
 - `GET /api/captures` returns the list of owned captures for the signed-in user.
 - `GET /api/captures/:id` returns details of the owned capture including items and preference flags.
+- `POST /api/captures/:id/lookup` starts an encyclopedia lookup for unknown ingredients on a parsed capture. See [encyclopedia lookup](capture/encyclopedia-lookup.md).
 - `GET /api/captures/:id/image` streams the image binary from blob storage with appropriate MIME headers.
 - `PATCH /api/captures/:id` renames an owned capture's attachment filename, updating blob storage and the database.
 - `DELETE /api/captures/:id` deletes the owned capture and its stored attachment, returning 204.
