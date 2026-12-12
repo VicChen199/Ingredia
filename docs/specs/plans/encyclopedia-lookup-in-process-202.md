@@ -34,14 +34,25 @@ Let the person keep using the rest of the app (other captures, favorites, prefer
 - Idle, auth, parse, in-progress, and body errors stay as they are today, except there is no POST-time `500 LOOKUP_FAILED` for a run that throws after the response — that failure is recorded by the runner’s `finally` (`lookupStatus: "finished"`) and surfaces on the next GET.
 - LLM settings stay on the web process (`LLM_*` / `LOOKUP_*` from `apps/web/.env.local`). No worker env export step.
 - Preference-flag behavior already on this branch stays unchanged.
+- Shorten the reclaim window from **3 minutes to 90 seconds** (one and a half minutes). A crashed or abandoned `running` claim can be reclaimed sooner; a healthy run (model ≤45s, optional 10s 429 wait, citations) still fits inside 90s with margin. Keep one shared constant everywhere the window is enforced or displayed.
 
 ## What stays unchanged
 
-- `claimEncyclopediaLookup`, `readEncyclopediaLookupTarget`, `runEncyclopediaLookup`, citation rules, model prompt, redirects, flag catalog writes
+- `claimEncyclopediaLookup`, `readEncyclopediaLookupTarget`, `runEncyclopediaLookup`, citation rules, model prompt, redirects, flag catalog writes (only the stale/reclaim duration changes)
 - `GET /api/captures` and `GET /api/captures/:id` field shapes (`lookupStatus`, `lookupStartedAt` already present)
 - Schema / migration `0004_lookup_status`
-- 3-minute reclaim window
 - Queue discard loop and production Compose (still no worker service)
+
+## Reclaim window (3 minutes → 90 seconds)
+
+Today the stale claim window is 3 minutes in both server and UI. Change it to **90_000 ms** in every place that hard-codes or documents that window:
+
+- [`packages/domain/src/encyclopedia-lookup.ts`](../../../packages/domain/src/encyclopedia-lookup.ts) — `LOOKUP_STALE_MS`
+- [`apps/web/components/analyze-panel.tsx`](../../../apps/web/components/analyze-panel.tsx) — `LOOKUP_STALE_MS` (button reclaim timer)
+- [`tests/integration/encyclopedia-lookup.test.ts`](../../../tests/integration/encyclopedia-lookup.test.ts) — cases that seed `lookupStartedAt` “inside the window” vs “older than the window”
+- [`docs/specs/capture/encyclopedia-lookup.md`](../capture/encyclopedia-lookup.md) — every “3 minutes” reclaim rule becomes “90 seconds” / “one and a half minutes”
+
+`LOOKUP_IN_PROGRESS` (`409`) still means “`running` and `lookupStartedAt` is newer than the window”; only the window length changes.
 
 ## Component 1 — Route
 
@@ -69,7 +80,7 @@ Responses after this change:
 | `400` | `LOOKUP_BODY_NOT_ALLOWED` | Non-empty body |
 | `401` | `UNAUTHENTICATED` | Signed out |
 | `404` | `CAPTURE_NOT_FOUND` | Missing / foreign |
-| `409` | `CAPTURE_NOT_PARSED` / `LOOKUP_IN_PROGRESS` | Same rules as today |
+| `409` | `CAPTURE_NOT_PARSED` / `LOOKUP_IN_PROGRESS` | Same rules as today, with the **90-second** reclaim window |
 | `500` | `LOOKUP_FAILED` | Unexpected failure **starting** the lookup (not model/citation failures after `202`) |
 
 ## Component 2 — Analyze screen
@@ -96,7 +107,8 @@ Update [`docs/specs/capture/encyclopedia-lookup.md`](../capture/encyclopedia-loo
 
 - Behavior: POST returns `202` after claim; run continues via `after()` in the web process; no enqueue.
 - Screen: polls detail GET while `running`; does not block the rest of the app.
-- Verify: browser check includes navigate away + return, or second capture, while lookup completes.
+- Reclaim: `running` is reclaimable when `lookupStartedAt` is at least **90 seconds** old (was 3 minutes).
+- Verify: browser check includes navigate away + return, or second capture, while lookup completes; confirm the button returns at 90 seconds for a stuck `running` row.
 - Constraints: still no worker/queue; remove “no polling” / “background polling out of scope” where they conflict.
 - Out of scope: automatic lookup after Analyze; queue/worker; separate worker container.
 
@@ -113,7 +125,7 @@ Route tests that today expect `200` + finished capture body after POST must chan
 - Successful claim → `202 { lookupStatus: "running" }` and row `lookupStatus === "running"` **immediately**.
 - Flush or await the scheduled `after()` work (mock `after` to run the callback inline in tests, or expose a test hook). Then assert `finished` and encyclopedia rows via `getCapture` / Prisma — same assertions as today’s post-conditions, just not on the POST body.
 - Idle / 401 / 404 / 409 / non-empty body cases stay.
-- Reclaim and “second lookup after finished” still claim; they return `202` again.
+- Reclaim and “second lookup after finished” still claim; they return `202` again. Reclaim fixtures use **90 seconds** (not 3 minutes) for “inside window” vs “stale.”
 - Unexpected throw **inside** the scheduled run: POST already returned `202`; after the run, `lookupStatus` is `finished` (existing runner `finally`). Do not expect POST `500` for download throws after schedule.
 - Runner-only describe blocks that call `runEncyclopediaLookup` directly stay as they are.
 
@@ -126,15 +138,16 @@ There is still no component-test harness for Analyze; browser verify covers poll
 - One Docker web container, same as today.
 - LLM / `LOOKUP_` vars on the web service only.
 - No Compose worker service, no `pnpm dev` worker requirement for lookup.
-- Accept the tradeoff: a web process crash or deploy mid-run leaves `running` until the 3-minute reclaim; the next press reclaims. That is the same reclaim tool already built; document it.
+- Accept the tradeoff: a web process crash or deploy mid-run leaves `running` until the **90-second** reclaim; the next press reclaims. Document that shorter window in the feature spec.
 
 ## Implementation order
 
-1. Spec edits for the new contract (so tests and UI share one source of truth).
-2. Route + `after()` + route test updates.
-3. Analyze poll + non-blocking UI.
-4. Manual verify: lookup, switch capture / open favorites, return, see finished breakdown.
-5. `pnpm test`, `pnpm typecheck`, `pnpm build`.
+1. Spec edits for the new contract, including the **90-second** reclaim window (so tests and UI share one source of truth).
+2. `LOOKUP_STALE_MS` → `90_000` in domain and Analyze, plus matching test fixtures.
+3. Route + `after()` + route test updates.
+4. Analyze poll + non-blocking UI.
+5. Manual verify: lookup, switch capture / open favorites, return, see finished breakdown; confirm stuck `running` becomes reclaimable at 90 seconds.
+6. `pnpm test`, `pnpm typecheck`, `pnpm build`.
 
 ## Explicit non-goals
 
