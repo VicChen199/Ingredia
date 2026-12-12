@@ -2,6 +2,7 @@
 // and store model proposals whose citation quotes are on the fetched page.
 // Contract: docs/specs/capture/encyclopedia-lookup.md.
 import { prisma } from "@project/db";
+import { log } from "@project/log";
 import { normalize } from "./process";
 
 const LOOKUP_STALE_MS = 3 * 60 * 1000;
@@ -26,8 +27,12 @@ const STRONG_PUBLISHERS = new Set([
   "jecfa",
 ]);
 
-export type EncyclopediaLookupModel = (tokens: string[]) => Promise<unknown[] | null>;
-export type CitationPageDownloader = (url: string) => Promise<string | null>;
+export type EncyclopediaLookupModel = (
+  tokens: string[],
+  catalog: { code: string; label: string }[],
+) => Promise<unknown[] | null>;
+export type CitationPageDownload = { text: string } | { redirectTo: string };
+export type CitationPageDownloader = (url: string) => Promise<CitationPageDownload | null>;
 
 export class LookupError extends Error {
   constructor(
@@ -54,7 +59,6 @@ type EvidenceProposal = {
   summary: string;
   publisher: string;
   url: string;
-  quote: string;
 };
 
 type RegulatoryProposal = {
@@ -62,7 +66,13 @@ type RegulatoryProposal = {
   statusText: string;
   authority: string;
   url: string;
-  quote: string;
+};
+
+type CatalogFlag = {
+  id: string;
+  code: string;
+  label: string;
+  categoryScope: string | null;
 };
 
 type ShapedProposal = {
@@ -73,6 +83,12 @@ type ShapedProposal = {
   profileSummary: string;
   evidence: EvidenceProposal;
   regulatory: RegulatoryProposal | null;
+  flags: unknown;
+};
+
+type KeptProposal = ShapedProposal & {
+  evidence: EvidenceProposal & { quote: string };
+  regulatory: (RegulatoryProposal & { quote: string }) | null;
 };
 
 function nonEmpty(value: unknown): string | null {
@@ -98,6 +114,60 @@ function quoteOnPage(page: string | null, quote: string): boolean {
   const needle = collapsedCitationText(quote);
   if (!needle) return false;
   return collapsedCitationText(page).includes(needle);
+}
+
+const QUOTE_MAX_CHARS = 400;
+
+function namesIngredient(text: string, names: string[]): boolean {
+  const haystack = text.toLowerCase();
+  return names.some((name) => haystack.includes(name.toLowerCase()));
+}
+
+// A long sentence is cut to a window that still contains the earliest name.
+function clipAroundName(sentence: string, names: string[]): string | null {
+  const haystack = sentence.toLowerCase();
+  let at = -1;
+  let length = 0;
+  for (const name of names) {
+    const found = haystack.indexOf(name.toLowerCase());
+    if (found >= 0 && (at < 0 || found < at)) {
+      at = found;
+      length = name.length;
+    }
+  }
+  if (at < 0) return null;
+  let start = Math.max(0, at - Math.floor((QUOTE_MAX_CHARS - Math.min(length, QUOTE_MAX_CHARS)) / 2));
+  let end = Math.min(sentence.length, start + QUOTE_MAX_CHARS);
+  if (end - start < QUOTE_MAX_CHARS) start = Math.max(0, end - QUOTE_MAX_CHARS);
+  if (start > 0) {
+    const space = sentence.indexOf(" ", start);
+    if (space >= 0 && space < at) start = space + 1;
+  }
+  if (end < sentence.length) {
+    const space = sentence.lastIndexOf(" ", end);
+    if (space > at) end = space;
+  }
+  const quote = sentence.slice(start, end).trim();
+  if (quote && quote.length <= QUOTE_MAX_CHARS && namesIngredient(quote, names)) return quote;
+  const tight = sentence.slice(at, Math.min(sentence.length, at + QUOTE_MAX_CHARS)).trim();
+  return tight && namesIngredient(tight, names) ? tight : null;
+}
+
+// The first sentence, tags removed and whitespace collapsed, that contains the
+// label token or the display name. Matching is case-insensitive. The returned
+// text keeps the page's own characters.
+function quoteFromPage(page: string | null, names: string[]): string | null {
+  if (page === null) return null;
+  const collapsed = collapsedCitationText(page);
+  const needles = [...new Set(names.map((name) => name.trim()).filter(Boolean))];
+  if (!collapsed || needles.length === 0) return null;
+  for (const part of collapsed.split(/(?<=[.!?])\s+/)) {
+    const sentence = part.trim();
+    if (!sentence || !namesIngredient(sentence, needles)) continue;
+    const quote = sentence.length <= QUOTE_MAX_CHARS ? sentence : clipAroundName(sentence, needles);
+    if (quote && collapsed.includes(quote)) return quote;
+  }
+  return null;
 }
 
 function strengthFor(publisher: string): "strong" | "moderate" | "limited" {
@@ -188,9 +258,8 @@ function shapeEvidence(value: unknown): EvidenceProposal | null {
   const summary = nonEmpty(row.summary);
   const publisher = nonEmpty(row.publisher);
   const url = nonEmpty(row.url);
-  const quote = nonEmpty(row.quote);
-  if (!isClaim(row.claimType) || !summary || !publisher || !url || !quote) return null;
-  return { claimType: row.claimType, summary, publisher, url, quote };
+  if (!isClaim(row.claimType) || !summary || !publisher || !url) return null;
+  return { claimType: row.claimType, summary, publisher, url };
 }
 
 function shapeRegulatory(value: unknown): RegulatoryProposal | null {
@@ -200,9 +269,8 @@ function shapeRegulatory(value: unknown): RegulatoryProposal | null {
   const statusText = nonEmpty(row.statusText);
   const authority = nonEmpty(row.authority);
   const url = nonEmpty(row.url);
-  const quote = nonEmpty(row.quote);
-  if (!/^[A-Z]{2,8}$/.test(jurisdiction) || !statusText || !authority || !url || !quote) return null;
-  return { jurisdiction, statusText, authority, url, quote };
+  if (!/^[A-Z]{2,8}$/.test(jurisdiction) || !statusText || !authority || !url) return null;
+  return { jurisdiction, statusText, authority, url };
 }
 
 function shapeProposal(value: unknown): ShapedProposal | null {
@@ -224,7 +292,28 @@ function shapeProposal(value: unknown): ShapedProposal | null {
     profileSummary,
     evidence,
     regulatory: shapeRegulatory(row.regulatory),
+    flags: row.flags,
   };
+}
+
+// A flag never drops the ingredient. Unknown codes are ignored, and a kept
+// child code also keeps the catalog parent before the first colon.
+function keptCatalogFlags(value: unknown, catalog: CatalogFlag[]): CatalogFlag[] {
+  if (!Array.isArray(value)) return [];
+  const byCode = new Map(catalog.map((flag) => [flag.code, flag]));
+  const kept = new Map<string, CatalogFlag>();
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const flag = byCode.get(entry.trim());
+    if (flag) kept.set(flag.code, flag);
+  }
+  for (const flag of [...kept.values()]) {
+    const colon = flag.code.indexOf(":");
+    if (colon <= 0) continue;
+    const parent = byCode.get(flag.code.slice(0, colon));
+    if (parent) kept.set(parent.code, parent);
+  }
+  return [...kept.values()];
 }
 
 async function aliasIds(normalized: string[]): Promise<Map<string, Set<string>>> {
@@ -246,12 +335,13 @@ async function aliasIds(normalized: string[]): Promise<Map<string, Set<string>>>
 async function writeKeptToken(
   captureId: string,
   item: UnknownItem,
-  proposal: ShapedProposal,
+  proposal: KeptProposal,
+  flags: CatalogFlag[],
   now: Date,
-): Promise<void> {
+): Promise<boolean> {
   const slug = slugFromDisplayName(proposal.displayName);
   const normalized = normalize(item.rawToken);
-  if (!slug || !normalized) return;
+  if (!slug || !normalized) return false;
 
   try {
     await prisma.$transaction(async (tx) => {
@@ -294,6 +384,16 @@ async function writeKeptToken(
                 },
               }
             : {}),
+          ...(flags.length > 0
+            ? {
+                flags: {
+                  create: flags.map((flag) => ({
+                    flagId: flag.id,
+                    productCategory: flag.categoryScope,
+                  })),
+                },
+              }
+            : {}),
         },
       });
       const updated = await tx.captureItem.updateMany({
@@ -302,8 +402,9 @@ async function writeKeptToken(
       });
       if (updated.count !== 1) throw new LookupItemChanged();
     });
+    return true;
   } catch (error) {
-    if (error instanceof LookupItemChanged || isUniqueViolation(error)) return;
+    if (error instanceof LookupItemChanged || isUniqueViolation(error)) return false;
     throw error;
   }
 }
@@ -329,6 +430,27 @@ export async function claimEncyclopediaLookup(
     data: { lookupStatus: "running", lookupStartedAt: now },
   });
   return claimed.count > 0;
+}
+
+// One redirect. The Location URL is checked here, before the second download.
+// A second redirect is not followed.
+async function openCitation(
+  url: string,
+  download: CitationPageDownloader,
+): Promise<{ url: string; text: string } | null> {
+  const first = await download(url);
+  if (!first) return null;
+  if ("text" in first) return { url, text: first.text };
+  if (!citationUrlAllowed(first.redirectTo)) {
+    log.info({ url: first.redirectTo }, "lookup: citation redirect refused");
+    return null;
+  }
+  const second = await download(first.redirectTo);
+  if (!second || !("text" in second)) {
+    log.info({ url: first.redirectTo }, "lookup: citation redirect was not a page");
+    return null;
+  }
+  return { url: first.redirectTo, text: second.text };
 }
 
 // Does not write. `idle` means the capture is parsed and has no unknown items.
@@ -364,7 +486,26 @@ async function performEncyclopediaLookup(
       },
     },
   });
-  if (!capture) return;
+  if (!capture) {
+    log.info({ captureId }, "lookup: capture disappeared before the run");
+    return;
+  }
+
+  const counts = {
+    unknown: capture.items.length,
+    linkedByAlias: 0,
+    ambiguous: 0,
+    sentToModel: 0,
+    modelReturned: 0,
+    modelMatched: 0,
+    stored: 0,
+  };
+  const finish = (reason: string) => {
+    log.info(
+      { captureId, ...counts, reason },
+      `lookup: finished — model returned information for ${counts.modelMatched} of ${counts.sentToModel} sent, stored ${counts.stored} new ingredients, linked ${counts.linkedByAlias} existing aliases`,
+    );
+  };
 
   const byAlias = await aliasIds(capture.items.map((item) => normalize(item.rawToken)));
   const remaining: UnknownItem[] = [];
@@ -375,32 +516,90 @@ async function performEncyclopediaLookup(
         where: { captureId, sortOrder: item.sortOrder, matchStatus: "unknown" },
         data: { matchStatus: "matched", ingredientId: ids[0] },
       });
+      counts.linkedByAlias += 1;
+      log.info({ captureId, token: item.rawToken }, "lookup: linked an existing encyclopedia alias");
       continue;
     }
-    if (ids.length > 1) continue;
+    if (ids.length > 1) {
+      counts.ambiguous += 1;
+      log.info({ captureId, token: item.rawToken }, "lookup: ambiguous alias, not sent to the model");
+      continue;
+    }
     remaining.push(item);
   }
 
-  if (remaining.length === 0) return;
-  if (!process.env.LLM_BASE_URL?.trim()) return;
+  counts.sentToModel = remaining.length;
+  if (remaining.length === 0) {
+    finish("no unknown tokens left for the model");
+    return;
+  }
+  if (!process.env.LOOKUP_LLM_BASE_URL?.trim() && !process.env.LLM_BASE_URL?.trim()) {
+    finish("lookup model URL is unset");
+    return;
+  }
 
-  const received = await complete(remaining.map((item) => item.rawToken));
-  if (!Array.isArray(received)) return;
+  const catalog = await prisma.preferenceFlag.findMany({
+    orderBy: { code: "asc" },
+    select: { id: true, code: true, label: true, categoryScope: true },
+  });
+  const tokens = remaining.map((item) => item.rawToken);
+  log.info({ captureId, tokens }, "lookup: sending tokens to the model");
+  const received = await complete(
+    tokens,
+    catalog.map(({ code, label }) => ({ code, label })),
+  );
+  if (!Array.isArray(received)) {
+    finish("model returned nothing");
+    return;
+  }
+  counts.modelReturned = received.length;
 
   const used = new Set<number>();
   const shaped: { item: UnknownItem; proposal: ShapedProposal }[] = [];
   for (const element of received) {
     const proposal = shapeProposal(element);
-    if (!proposal || !citationUrlAllowed(proposal.evidence.url)) continue;
+    if (!proposal) {
+      log.info({ captureId }, "lookup: dropped a model proposal because its shape was incomplete");
+      continue;
+    }
+    if (!citationUrlAllowed(proposal.evidence.url)) {
+      log.info(
+        { captureId, token: proposal.token, url: proposal.evidence.url },
+        "lookup: dropped a model proposal because the evidence url was refused",
+      );
+      continue;
+    }
     const item = remaining.find((candidate) =>
       !used.has(candidate.sortOrder) && normalize(candidate.rawToken) === normalize(proposal.token),
     );
-    if (!item) continue;
-    const regulatory = proposal.regulatory && citationUrlAllowed(proposal.regulatory.url)
-      ? proposal.regulatory
-      : null;
+    if (!item) {
+      log.info(
+        { captureId, token: proposal.token },
+        "lookup: dropped a model proposal because the token was not one we sent",
+      );
+      continue;
+    }
+    let regulatory = proposal.regulatory;
+    if (regulatory && !citationUrlAllowed(regulatory.url)) {
+      log.info(
+        { captureId, token: item.rawToken, url: regulatory.url },
+        "lookup: regulatory url refused; the ingredient can still be stored from the evidence page",
+      );
+      regulatory = null;
+    }
     used.add(item.sortOrder);
     shaped.push({ item, proposal: { ...proposal, regulatory } });
+  }
+  counts.modelMatched = shaped.length;
+  log.info(
+    { captureId, asked: tokens.length, modelReturned: received.length, modelMatched: shaped.length },
+    `lookup: model replied with ${received.length} ${received.length === 1 ? "proposal" : "proposals"}, ${shaped.length} of ${tokens.length} tokens are usable`,
+  );
+
+  for (const item of remaining) {
+    if (!used.has(item.sortOrder)) {
+      log.info({ captureId, token: item.rawToken }, "lookup: model returned no usable information for this token");
+    }
   }
 
   const urls = new Set<string>();
@@ -410,20 +609,62 @@ async function performEncyclopediaLookup(
       urls.add(proposal.regulatory.url);
     }
   }
-  const pages = new Map<string, string | null>();
+  const pages = new Map<string, { url: string; text: string } | null>();
+  if (urls.size > 0) {
+    log.info({ captureId, urls: [...urls] }, "lookup: opening citation pages");
+  }
   await Promise.all([...urls].map(async (url) => {
-    pages.set(url, await download(url));
+    pages.set(url, await openCitation(url, download));
   }));
 
   const now = new Date();
   for (const { item, proposal } of shaped) {
-    if (!quoteOnPage(pages.get(proposal.evidence.url) ?? null, proposal.evidence.quote)) continue;
-    const regulatory = proposal.regulatory
-      && quoteOnPage(pages.get(proposal.regulatory.url) ?? null, proposal.regulatory.quote)
-      ? proposal.regulatory
-      : null;
-    await writeKeptToken(captureId, item, { ...proposal, regulatory }, now);
+    const names = [item.rawToken, proposal.displayName];
+    const evidencePage = pages.get(proposal.evidence.url) ?? null;
+    const evidenceQuote = quoteFromPage(evidencePage?.text ?? null, names);
+    if (!evidencePage || !evidenceQuote || !quoteOnPage(evidencePage.text, evidenceQuote)) {
+      log.info(
+        { captureId, token: item.rawToken, url: proposal.evidence.url },
+        evidencePage
+          ? "lookup: evidence page did not name the ingredient"
+          : "lookup: evidence page was not usable",
+      );
+      continue;
+    }
+    let regulatory: KeptProposal["regulatory"] = null;
+    if (proposal.regulatory) {
+      const regulatoryPage = pages.get(proposal.regulatory.url) ?? null;
+      const regulatoryQuote = quoteFromPage(regulatoryPage?.text ?? null, names);
+      if (!regulatoryPage || !regulatoryQuote || !quoteOnPage(regulatoryPage.text, regulatoryQuote)) {
+        log.info(
+          { captureId, token: item.rawToken, url: proposal.regulatory.url },
+          "lookup: regulatory page did not name the ingredient; storing the ingredient without it",
+        );
+      } else {
+        regulatory = { ...proposal.regulatory, url: regulatoryPage.url, quote: regulatoryQuote };
+      }
+    }
+    const stored = await writeKeptToken(
+      captureId,
+      item,
+      {
+        ...proposal,
+        evidence: { ...proposal.evidence, url: evidencePage.url, quote: evidenceQuote },
+        regulatory,
+      },
+      keptCatalogFlags(proposal.flags, catalog),
+      now,
+    );
+    if (stored) counts.stored += 1;
+    log.info(
+      { captureId, token: item.rawToken, url: proposal.evidence.url, stored },
+      stored
+        ? "lookup: stored ingredient"
+        : "lookup: evidence quote matched but the ingredient was not stored",
+    );
   }
+
+  finish("citation checks done");
 }
 
 // On every exit for a capture this user owns, lookupStatus becomes finished.

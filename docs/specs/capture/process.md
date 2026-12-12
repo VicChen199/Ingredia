@@ -79,7 +79,8 @@ CaptureItems.
 replies with one line: the label's ingredient names in label order, separated
 by commas, with OCR misreads fixed (`Butt3r` → `Butter`), multi-word names
 kept together, bracketed sub-ingredients listed as their own names
-(`Fragrance (Parfum, Limonene)` → `Fragrance, Parfum, Limonene`), and anything
+(`Fragrance (Parfum, Limonene)` → `Fragrance, Parfum, Limonene`;
+`Artificial food coloring (Red 40, Blue #1)` → `Artificial food coloring, Red 40, Blue #1`), and anything
 that is not an ingredient dropped (brand names, "may contain" warnings, net
 weight). Cleanup runs before the Capture's status is claimed, on pasted text
 and OCR text alike; OCR text has already had its line breaks and
@@ -152,6 +153,7 @@ ingredient breakdown structure are unchanged.
 | `text: "Ingredients: Coconut Oil; Crème."` | Two items: `Coconut Oil` → `matched`; `Crème` normalizes to `creme` → `unknown`. |
 | `text: "Fragrance (Parfum, Limonene)"`, no model configured | One item; normalizes to `fragrance parfum limonene` → `unknown`. |
 | `text: "Fragrance (Parfum, Limonene)"`, model configured | Three items: `Fragrance`, `Parfum`, `Limonene`, each matched on its own. |
+| `text: "Artificial food coloring (Red 40, Blue #1)"`, model configured | Three items: `Artificial food coloring`, `Red 40`, `Blue #1`. `Blue #1` normalizes to `blue 1`. |
 | Model configured, `text: "Brand X Lotion INGREDIENTS: Aqua, Shea Butt3r; Parfum. Keep out of reach of children."` | Three items: `Aqua`, `Shea Butter`, `Parfum`. |
 | Model configured, `text` contains `Vitamin B12` | `Vitamin B12` is kept as written. |
 | Token whose normalized form is an alias of two ingredients | `ambiguous`, `ingredient_id` null. |

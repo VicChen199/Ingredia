@@ -46,6 +46,9 @@ describe("cleanLabelText", () => {
     expect(init.headers.Authorization).toBe("Bearer test-key");
     const body = JSON.parse(init.body);
     expect(body.model).toBe("generate");
+    expect(body.messages[0].content).toContain(
+      "Artificial food coloring (Red 40, Blue #1) becomes Artificial food coloring, Red 40, Blue #1",
+    );
     expect(body.messages.at(-1)).toEqual({ role: "user", content: LABEL });
   });
 

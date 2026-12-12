@@ -1,4 +1,4 @@
-// Capture-read citations, displayed in their returned order without truncation.
+// Capture-read citations and regulatory entries, displayed in API order.
 export interface IngredientEvidence {
   claimType: "safety" | "function" | "controversy";
   summary: string;
@@ -6,6 +6,14 @@ export interface IngredientEvidence {
   publisher: string;
   strength: "strong" | "moderate" | "limited";
   publishedOn: string | null;
+}
+
+export interface IngredientRegulatoryStatus {
+  jurisdiction: string;
+  statusText: string;
+  authority: string;
+  sourceUrl: string;
+  asOfDate: string;
 }
 
 const claimLabels: Record<IngredientEvidence["claimType"], string> = {
@@ -58,6 +66,28 @@ export function IngredientSources({ evidence }: { evidence: IngredientEvidence[]
           </li>
         );
       })}
+    </ul>
+  );
+}
+
+export function IngredientRegulatoryStatuses({ statuses }: { statuses: IngredientRegulatoryStatus[] }) {
+  if (statuses.length === 0) return null;
+
+  return (
+    <ul className="mt-2 space-y-1 text-xs leading-relaxed text-neutral-600 [overflow-wrap:anywhere]">
+      {statuses.map((status, index) => (
+        <li key={index}>
+          {status.jurisdiction}: {status.statusText}{" · "}
+          {sourceLocation(status.sourceUrl) ? (
+            <a
+              href={status.sourceUrl}
+              className="rounded-xs text-forest underline underline-offset-2 hover:decoration-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-forest"
+            >
+              {status.authority}
+            </a>
+          ) : status.authority}
+        </li>
+      ))}
     </ul>
   );
 }

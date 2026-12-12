@@ -29,18 +29,29 @@ Other knobs, all optional for local dev:
 
 ## Optional language-model configuration
 
-Label cleanup ([process](capture/process.md), ADR-0014) and encyclopedia
-lookup ([encyclopedia lookup](capture/encyclopedia-lookup.md)) read three
-optional server-only settings. For the Next.js development app, place them
-in the gitignored `apps/web/.env.local`. The lookup runs in the web process,
-so it reads that same file. None has a default, and none is ever prefixed
-with `NEXT_PUBLIC_`. Unset `LLM_BASE_URL` skips the model call.
+Label cleanup ([process](capture/process.md), ADR-0014) reads three optional
+server-only settings. Encyclopedia lookup ([encyclopedia lookup](capture/encyclopedia-lookup.md))
+reads those same three, unless a matching `LOOKUP_` name below is non-empty.
+For the Next.js development app, place them in the gitignored
+`apps/web/.env.local`. The lookup runs in the web process, so it reads that
+same file. None is ever prefixed with `NEXT_PUBLIC_`. Unset `LLM_BASE_URL`
+skips label cleanup's model call.
 
 - `LLM_BASE_URL` — an OpenAI-compatible endpoint ending in `/v1`, such as the
-  Classroom AI URL. Unset means no model call.
+  Classroom AI URL. Unset means no model call for label cleanup. Encyclopedia
+  lookup also skips the model when this and `LOOKUP_LLM_BASE_URL` are both unset.
 - `OPENAI_API_KEY` — the team key, sent as a bearer token when set. OCR does
   not use it; setting it alone does not enable cleanup.
 - `LLM_MODEL` — the model name, `generate` on Classroom AI.
+
+Encyclopedia lookup can point at a different endpoint without changing label
+cleanup. A non-empty value overrides that one setting for the lookup only.
+A blank value leaves the shared name in place.
+
+- `LOOKUP_LLM_BASE_URL` — overrides `LLM_BASE_URL` for encyclopedia lookup.
+- `LOOKUP_OPENAI_API_KEY` — overrides `OPENAI_API_KEY` for encyclopedia lookup.
+- `LOOKUP_LLM_MODEL` — overrides `LLM_MODEL` for encyclopedia lookup. When both
+  model names are unset, the lookup uses `generate`.
 
 Compose does not forward these settings to containers. Restart the
 development server after editing environment values. The lookup has no

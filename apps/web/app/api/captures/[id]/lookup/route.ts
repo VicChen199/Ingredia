@@ -31,15 +31,20 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
   }
 
   const { id } = await context.params;
+  log.info({ captureId: id }, "lookup: button request received");
 
   try {
     const target = await readEncyclopediaLookupTarget(id, userId);
-    if (target === "idle") return Response.json({ lookupStatus: "idle" });
+    if (target === "idle") {
+      log.info({ captureId: id }, "lookup: nothing to look up");
+      return Response.json({ lookupStatus: "idle" });
+    }
     const claimed = await claimEncyclopediaLookup(id, userId);
     if (!claimed) throw new LookupError("LOOKUP_IN_PROGRESS", 409, "a lookup is already running");
     await runEncyclopediaLookup(id, userId, completeEncyclopediaLookup, downloadCitationPage);
   } catch (error) {
     if (error instanceof LookupError) {
+      log.info({ captureId: id, code: error.code }, "lookup: refused");
       return errorResponse(error.code, error.message, error.status);
     }
     log.error({ err: error, captureId: id }, "encyclopedia lookup failed");

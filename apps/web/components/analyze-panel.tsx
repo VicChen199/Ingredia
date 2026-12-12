@@ -2,13 +2,22 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { orderIngredientBreakdown } from "./ingredient-order";
-import { IngredientSources, type IngredientEvidence } from "./ingredient-sources";
+import {
+  IngredientSources,
+  IngredientRegulatoryStatuses,
+  type IngredientEvidence,
+  type IngredientRegulatoryStatus,
+} from "./ingredient-sources";
 import { FavoriteButton } from "./favorites/favorite-button";
+
+const LOOKUP_STALE_MS = 3 * 60 * 1000;
 
 export interface CaptureSummary {
   id: string;
   source: string;
   status: string;
+  lookupStatus: "idle" | "running" | "finished";
+  lookupStartedAt: string | null;
   blobName: string | null;
   rawText: string | null;
   createdAt: string;
@@ -30,6 +39,7 @@ export interface CaptureItemDetail {
       summary: string;
     } | null;
     evidence: IngredientEvidence[];
+    regulatoryStatuses: IngredientRegulatoryStatus[];
     flags: Array<{
       id: string;
       code: string;
@@ -80,6 +90,8 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
   const [loadingCaptures, setLoadingCaptures] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [pendingLookups, setPendingLookups] = useState<Set<string>>(() => new Set());
+  const [lookupNow, setLookupNow] = useState(Date.now);
   const [ingredientText, setIngredientText] = useState("");
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
 
@@ -143,6 +155,84 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
       setSelectedCapture(null);
     }
   }, [selectedCaptureId, fetchCaptureDetail]);
+
+  // Restore reclaim locally at the claim's expiry; no network polling.
+  useEffect(() => {
+    const now = Date.now();
+    setLookupNow(now);
+    if (selectedCapture?.lookupStatus !== "running" || !selectedCapture.lookupStartedAt) return;
+    const remaining = Date.parse(selectedCapture.lookupStartedAt) + LOOKUP_STALE_MS - now;
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => setLookupNow(Date.now()), remaining);
+    return () => window.clearTimeout(timer);
+  }, [selectedCapture?.id, selectedCapture?.lookupStatus, selectedCapture?.lookupStartedAt]);
+
+  const lookingUp = selectedCaptureId !== null && pendingLookups.has(selectedCaptureId);
+  const lookupRunning = selectedCapture?.lookupStatus === "running" && (
+    selectedCapture.lookupStartedAt === null ||
+    lookupNow < Date.parse(selectedCapture.lookupStartedAt) + LOOKUP_STALE_MS
+  );
+  const canLookup = selectedCapture?.id === selectedCaptureId &&
+    selectedCapture?.status === "parsed" &&
+    selectedCapture.items.some((item) => item.matchStatus === "unknown") &&
+    !lookupRunning && !loadingDetail && !analyzing;
+
+  const handleLookup = async () => {
+    if (!selectedCaptureId || !canLookup || lookingUp) return;
+    const id = selectedCaptureId;
+    const requestedAt = new Date().toISOString();
+    console.info("[lookup] button clicked", {
+      captureId: id,
+      unknown: selectedCapture?.items
+        .filter((item) => item.matchStatus === "unknown")
+        .map((item) => item.rawToken) ?? [],
+    });
+    setPendingLookups((current) => new Set(current).add(id));
+    setToast(null);
+    try {
+      const res = await fetch(`/api/captures/${encodeURIComponent(id)}/lookup`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as {
+          error?: { code?: string; message?: string };
+        } | null;
+        if (res.status === 409 && body?.error?.code === "LOOKUP_IN_PROGRESS") {
+          // A race response has no claim time; wait from this request before reclaiming.
+          setSelectedCapture((current) => current?.id === id ? {
+            ...current, lookupStatus: "running", lookupStartedAt: requestedAt,
+          } : current);
+          return;
+        }
+        throw new Error(body?.error?.message ?? `Ingredient lookup failed (${res.status})`);
+      }
+      const result = (await res.json()) as CaptureDetail | { lookupStatus: "idle" };
+      if (result.lookupStatus === "finished" && result.id === id) {
+        console.info("[lookup] response", {
+          captureId: id,
+          matched: result.items.filter((item) => item.matchStatus === "matched").map((item) => item.rawToken),
+          stillUnknown: result.items.filter((item) => item.matchStatus === "unknown").map((item) => item.rawToken),
+        });
+        setSelectedCapture((current) => current?.id === id ? result : current);
+      } else if (result.lookupStatus === "idle") {
+        console.info("[lookup] response", { captureId: id, lookupStatus: "idle" });
+      } else {
+        throw new Error("The lookup did not return a finished capture.");
+      }
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : "Unable to look up ingredients.",
+        type: "error",
+      });
+    } finally {
+      setPendingLookups((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+    }
+  };
 
   // 3. Trigger Scanning and OCR processing
   const handleAnalyze = async () => {
@@ -258,7 +348,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
           {selectedCaptureId && <FavoriteButton captureId={selectedCaptureId} label={fileName || "selected capture"} disabled={loadingDetail} />}
           <button
             type="button"
-            disabled={analyzing || loadingDetail || !selectedCaptureId}
+            disabled={analyzing || lookingUp || loadingDetail || !selectedCaptureId}
             onClick={() => void handleAnalyze()}
             className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-white bg-white px-4 py-2 text-sm font-bold text-forest shadow-sm transition-all duration-150 hover:-translate-y-0.5 hover:scale-[1.02] hover:bg-ivory hover:shadow-md active:translate-y-0 active:scale-[0.98] active:shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:pointer-events-none disabled:opacity-50 motion-reduce:transform-none"
           >
@@ -286,10 +376,6 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
           <p className="mt-2 text-xs text-neutral-600">When supplied, this text is analyzed instead of reading the image. Leave it empty to use OCR, then choose Analyze Photo.</p>
         </details>
       )}
-      {selectedCapture && selectedCapture.status !== "uploaded" && (
-        <p className="text-sm text-neutral-600">This capture keeps its saved analysis. <a href="/capture" className="underline">Upload a new photo</a> to analyze it again with the updated parser.</p>
-      )}
-
       {toast && (
         <div
           role="alert"
@@ -397,6 +483,20 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
             </span>
           </div>
 
+          <div aria-live="polite">
+            {lookingUp ? (
+              <p role="status" className="text-sm text-white">Looking up ingredients…</p>
+            ) : canLookup && (
+              <button
+                type="button"
+                onClick={() => void handleLookup()}
+                className="inline-flex cursor-pointer items-center rounded-md border border-white bg-white px-4 py-2 text-sm font-bold text-forest shadow-sm hover:bg-ivory focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+              >
+                Look up unknown ingredients
+              </button>
+            )}
+          </div>
+
           {/* User Preference Alerts Banner */}
           {flaggedItems.length > 0 && (
             <div
@@ -459,6 +559,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
                               </p>
                             )}
                             <IngredientSources evidence={item.ingredient.evidence} />
+                            <IngredientRegulatoryStatuses statuses={item.ingredient.regulatoryStatuses} />
                           </div>
                         ) : (
                           <span className="text-neutral-400 italic">Not in encyclopedia</span>

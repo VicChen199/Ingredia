@@ -10,7 +10,14 @@ delete process.env.DATABASE_URL;
 const QUOTE = "niacinamide is used as a skin-conditioning agent";
 const PAGE = "https://example.test/niacinamide";
 const PAGE_HTML = "<div><span>niacinamide</span>   is\nused as a skin-conditioning agent</div>";
-const ENV_KEYS = ["LLM_BASE_URL", "OPENAI_API_KEY", "LLM_MODEL"] as const;
+const ENV_KEYS = [
+  "LLM_BASE_URL",
+  "OPENAI_API_KEY",
+  "LLM_MODEL",
+  "LOOKUP_LLM_BASE_URL",
+  "LOOKUP_OPENAI_API_KEY",
+  "LOOKUP_LLM_MODEL",
+] as const;
 
 const services = vi.hoisted(() => ({
   completeEncyclopediaLookup: vi.fn(),
@@ -62,7 +69,13 @@ type ItemSeed = {
 
 function proposal(
   token: string,
-  patch: { displayName?: string; originSummary?: string; evidence?: Record<string, unknown>; regulatory?: Record<string, unknown> | null } = {},
+  patch: {
+    displayName?: string;
+    originSummary?: string;
+    evidence?: Record<string, unknown>;
+    regulatory?: Record<string, unknown> | null;
+    flags?: unknown;
+  } = {},
 ) {
   const displayName = patch.displayName ?? (token === "Niacinamide" ? "Niacinamide" : token);
   return {
@@ -76,7 +89,6 @@ function proposal(
       summary: "Used as a cosmetic skin-conditioning agent.",
       publisher: "U.S. Food and Drug Administration",
       url: PAGE,
-      quote: QUOTE,
       ...patch.evidence,
     },
     regulatory: patch.regulatory === undefined ? {
@@ -84,8 +96,8 @@ function proposal(
       statusText: "Permitted as a cosmetic ingredient.",
       authority: "U.S. Food and Drug Administration",
       url: PAGE,
-      quote: QUOTE,
     } : patch.regulatory,
+    ...("flags" in patch ? { flags: patch.flags } : {}),
   };
 }
 
@@ -400,10 +412,12 @@ describe("runEncyclopediaLookup", () => {
     await db.prisma.capture.deleteMany();
     await db.prisma.regulatoryStatus.deleteMany();
     await db.prisma.evidence.deleteMany();
+    await db.prisma.userPreference.deleteMany();
     await db.prisma.ingredientFlag.deleteMany();
     await db.prisma.ingredientProfile.deleteMany();
     await db.prisma.ingredientAlias.deleteMany();
     await db.prisma.ingredient.deleteMany();
+    await db.prisma.preferenceFlag.deleteMany();
   });
 
   afterEach(() => {
@@ -420,8 +434,14 @@ describe("runEncyclopediaLookup", () => {
     expect(modelUrl).toBe("https://llm.example/v1/chat/completions");
     expect(modelInit.headers.Authorization).toBe("Bearer test-key");
     const modelBody = JSON.parse(modelInit.body);
-    expect(modelBody).toMatchObject({ model: "generate", temperature: 0 });
-    expect(JSON.parse(modelBody.messages.at(-1).content).tokens).toEqual(["Niacinamide"]);
+    expect(modelBody).toMatchObject({ model: "generate" });
+    expect(modelBody).not.toHaveProperty("temperature");
+    expect(modelBody.messages[0].content).toContain('"originSummary":"synthetic"');
+    expect(modelBody.messages[0].content).not.toContain('"quote"');
+    expect(JSON.parse(modelBody.messages.at(-1).content)).toEqual({
+      tokens: ["Niacinamide"],
+      catalog: [],
+    });
     const pageCalls = fetchMock.mock.calls.filter((call) => !String(call[0]).endsWith("/chat/completions"));
     expect(pageCalls).toHaveLength(1);
     expect(pageCalls[0]?.[1]).toMatchObject({ redirect: "manual" });
@@ -468,11 +488,9 @@ describe("runEncyclopediaLookup", () => {
     expect(JSON.stringify(view)).not.toContain("sourceQuote");
   });
 
-  it("writes nothing when the evidence quote is absent", async () => {
+  it("writes nothing when the page does not name the ingredient", async () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
-    const row = proposal("Niacinamide");
-    delete (row.evidence as { quote?: string }).quote;
-    stubFetch([row]);
+    stubFetch([proposal("Niacinamide")], "<p>Water is a solvent.</p>");
 
     await runLookup(capture.id);
 
@@ -486,17 +504,69 @@ describe("runEncyclopediaLookup", () => {
     });
   });
 
-  it("stores evidence without a regulatory row when the regulatory quote is not on the page", async () => {
+  it("stores the page sentence and ignores a quote the model invented", async () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
-    stubFetch([proposal("Niacinamide", {
-      regulatory: {
-        jurisdiction: "US",
-        statusText: "Permitted as a cosmetic ingredient.",
-        authority: "U.S. Food and Drug Administration",
-        url: PAGE,
-        quote: "this regulatory sentence is not on the page",
-      },
-    })]);
+    stubFetch(
+      [proposal("Niacinamide", {
+        regulatory: null,
+        evidence: { quote: "this sentence was not on the page" },
+      })],
+      "<p>Intro.</p> <p>Niacinamide is a form of vitamin B3.</p>",
+    );
+
+    await runLookup(capture.id);
+
+    const evidence = await db.prisma.evidence.findFirstOrThrow();
+    expect(evidence.sourceQuote).toBe("Niacinamide is a form of vitamin B3.");
+    expect(evidence.sourceUrl).toBe(PAGE);
+  });
+
+  it("stores a sentence that matches the display name when the label token is absent", async () => {
+    const capture = await createCapture({ items: [{ rawToken: "BHT", matchStatus: "unknown" }] });
+    stubFetch(
+      [proposal("BHT", { displayName: "Butylated hydroxytoluene", regulatory: null })],
+      "<p>Butylated hydroxytoluene is an antioxidant.</p>",
+    );
+
+    await runLookup(capture.id);
+
+    const evidence = await db.prisma.evidence.findFirstOrThrow();
+    expect(evidence.sourceQuote).toBe("Butylated hydroxytoluene is an antioxidant.");
+  });
+
+  it("copies a bounded window when the naming sentence is longer than 400 characters", async () => {
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    const sentence = `${"alpha ".repeat(80)}Niacinamide ${"omega ".repeat(80)}end.`;
+    stubFetch([proposal("Niacinamide", { regulatory: null })], `<p>${sentence}</p>`);
+
+    await runLookup(capture.id);
+
+    const evidence = await db.prisma.evidence.findFirstOrThrow();
+    expect(evidence.sourceQuote.length).toBeLessThanOrEqual(400);
+    expect(evidence.sourceQuote).toContain("Niacinamide");
+    expect(sentence.replace(/\s+/g, " ").trim()).toContain(evidence.sourceQuote);
+  });
+
+  it("stores evidence without a regulatory row when the regulatory page does not name the ingredient", async () => {
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    const regulatoryUrl = "https://example.test/rules";
+    configureModel();
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/chat/completions")) {
+        return chat(JSON.stringify({
+          ingredients: [proposal("Niacinamide", {
+            regulatory: {
+              jurisdiction: "US",
+              statusText: "Permitted as a cosmetic ingredient.",
+              authority: "U.S. Food and Drug Administration",
+              url: regulatoryUrl,
+            },
+          })],
+        }));
+      }
+      if (String(url) === regulatoryUrl) return html("<p>Permitted additives are listed here.</p>");
+      return html(PAGE_HTML);
+    });
 
     await runLookup(capture.id);
 
@@ -530,7 +600,7 @@ describe("runEncyclopediaLookup", () => {
     stubFetch(
       rows.map((row) => proposal(row.token, {
         regulatory: null,
-        evidence: { publisher: row.publisher, quote: row.quote, url: PAGE },
+        evidence: { publisher: row.publisher, url: PAGE },
       })),
       rows.map((row) => `<p>${row.quote}</p>`).join(" "),
     );
@@ -629,6 +699,60 @@ describe("runEncyclopediaLookup", () => {
     });
   }, 20_000);
 
+  it("sends the lookup to LOOKUP_ settings when those are set", async () => {
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    configureModel();
+    process.env.LOOKUP_LLM_BASE_URL = "https://api.openai.com/v1";
+    process.env.LOOKUP_OPENAI_API_KEY = "personal-key";
+    process.env.LOOKUP_LLM_MODEL = "gpt-4o-mini";
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/chat/completions")) return chat(JSON.stringify({ ingredients: [] }));
+      throw new Error("page should not be fetched");
+    });
+
+    await runLookup(capture.id);
+
+    const [modelUrl, modelInit] = fetchMock.mock.calls.find((call) => String(call[0]).endsWith("/chat/completions"))!;
+    expect(modelUrl).toBe("https://api.openai.com/v1/chat/completions");
+    expect(modelInit.headers.Authorization).toBe("Bearer personal-key");
+    expect(JSON.parse(modelInit.body).model).toBe("gpt-4o-mini");
+    expect(await db.prisma.ingredient.count()).toBe(0);
+  });
+
+  it("uses a shared setting when its LOOKUP_ name is blank", async () => {
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    configureModel();
+    process.env.LOOKUP_LLM_BASE_URL = "  ";
+    process.env.LOOKUP_OPENAI_API_KEY = "";
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/chat/completions")) return chat(JSON.stringify({ ingredients: [] }));
+      throw new Error("page should not be fetched");
+    });
+
+    await runLookup(capture.id);
+
+    const [modelUrl, modelInit] = fetchMock.mock.calls.find((call) => String(call[0]).endsWith("/chat/completions"))!;
+    expect(modelUrl).toBe("https://llm.example/v1/chat/completions");
+    expect(modelInit.headers.Authorization).toBe("Bearer test-key");
+    expect(JSON.parse(modelInit.body).model).toBe("generate");
+  });
+
+  it("calls the model when only LOOKUP_LLM_BASE_URL is set", async () => {
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    process.env.LOOKUP_LLM_BASE_URL = "https://api.openai.com/v1";
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/chat/completions")) return chat(JSON.stringify({ ingredients: [] }));
+      throw new Error("page should not be fetched");
+    });
+
+    await runLookup(capture.id);
+
+    const [modelUrl, modelInit] = fetchMock.mock.calls.find((call) => String(call[0]).endsWith("/chat/completions"))!;
+    expect(modelUrl).toBe("https://api.openai.com/v1/chat/completions");
+    expect(modelInit.headers.Authorization).toBeUndefined();
+    expect(JSON.parse(modelInit.body).model).toBe("generate");
+  });
+
   it("does not call fetch when LLM_BASE_URL is unset", async () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
 
@@ -683,6 +807,71 @@ describe("runEncyclopediaLookup", () => {
     });
   });
 
+  it("follows one redirect and stores the sentence from the final page", async () => {
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    const finalUrl = "https://example.test/landed";
+    configureModel();
+    const pageUrls: string[] = [];
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/chat/completions")) {
+        return chat(JSON.stringify({ ingredients: [proposal("Niacinamide", { regulatory: null })] }));
+      }
+      pageUrls.push(String(url));
+      if (String(url) === PAGE) {
+        return new Response(null, { status: 301, headers: { Location: "/landed" } });
+      }
+      return html(PAGE_HTML);
+    });
+
+    await runLookup(capture.id);
+
+    expect(pageUrls).toEqual([PAGE, finalUrl]);
+    const evidence = await db.prisma.evidence.findFirstOrThrow();
+    expect(evidence.sourceUrl).toBe(finalUrl);
+    expect(evidence.sourceQuote).toBe(QUOTE);
+  });
+
+  it("does not fetch a citation redirect that points at a private address", async () => {
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    configureModel();
+    const pageUrls: string[] = [];
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/chat/completions")) {
+        return chat(JSON.stringify({ ingredients: [proposal("Niacinamide", { regulatory: null })] }));
+      }
+      pageUrls.push(String(url));
+      return new Response(null, { status: 302, headers: { Location: "http://10.0.0.8/secret" } });
+    });
+
+    await runLookup(capture.id);
+
+    expect(pageUrls).toEqual([PAGE]);
+    expect(await db.prisma.ingredient.count()).toBe(0);
+  });
+
+  it("does not follow a second citation redirect", async () => {
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    const hop = "https://example.test/hop";
+    const finalUrl = "https://example.test/final";
+    configureModel();
+    const pageUrls: string[] = [];
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/chat/completions")) {
+        return chat(JSON.stringify({ ingredients: [proposal("Niacinamide", { regulatory: null })] }));
+      }
+      pageUrls.push(String(url));
+      if (String(url) === PAGE) return new Response(null, { status: 301, headers: { Location: hop } });
+      if (String(url) === hop) return new Response(null, { status: 301, headers: { Location: finalUrl } });
+      return html(PAGE_HTML);
+    });
+
+    await runLookup(capture.id);
+
+    expect(pageUrls).toEqual([PAGE, hop]);
+    expect(pageUrls).not.toContain(finalUrl);
+    expect(await db.prisma.ingredient.count()).toBe(0);
+  });
+
   it("drops a token when the page download times out and does not download again", async () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
     configureModel();
@@ -708,8 +897,11 @@ describe("runEncyclopediaLookup", () => {
     await db.prisma.ingredient.create({
       data: { id: "lookup-existing", slug: "niacinamide", displayName: "Existing" },
     });
+    await db.prisma.preferenceFlag.create({
+      data: { code: "lookup-gluten", label: "Gluten", categoryScope: "food" },
+    });
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
-    stubFetch([proposal("Niacinamide")]);
+    stubFetch([proposal("Niacinamide", { flags: ["lookup-gluten"] })]);
 
     await runLookup(capture.id);
 
@@ -719,6 +911,7 @@ describe("runEncyclopediaLookup", () => {
     });
     expect(await db.prisma.evidence.count({ where: { ingredientId: "lookup-existing" } })).toBe(0);
     expect(await db.prisma.ingredientAlias.count({ where: { ingredientId: "lookup-existing" } })).toBe(0);
+    expect(await db.prisma.ingredientFlag.count({ where: { ingredientId: "lookup-existing" } })).toBe(0);
     expect(await db.prisma.ingredient.count({ where: { slug: "niacinamide" } })).toBe(1);
   });
 
@@ -810,5 +1003,112 @@ describe("runEncyclopediaLookup", () => {
       lookupStatus: "finished",
     });
     expect(await db.prisma.ingredient.count()).toBe(0);
+  });
+
+  it("stores the ingredient and links only a catalog flag code", async () => {
+    await db.prisma.preferenceFlag.create({
+      data: { code: "lookup-gluten", label: "Gluten", categoryScope: null },
+    });
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    stubFetch([proposal("Niacinamide", { flags: ["lookup-gluten", "lookup-gluten", "lookup-not-in-catalog"] })]);
+
+    await runLookup(capture.id);
+
+    const modelCall = fetchMock.mock.calls.find((call) => String(call[0]).endsWith("/chat/completions"));
+    const modelBody = JSON.parse(modelCall?.[1].body);
+    expect(modelBody.messages[0].content).toContain("Never invent a code");
+    expect(modelBody.messages[0].content).not.toContain("lookup-gluten");
+    expect(JSON.parse(modelBody.messages.at(-1).content)).toEqual({
+      tokens: ["Niacinamide"],
+      catalog: [{ code: "lookup-gluten", label: "Gluten" }],
+    });
+
+    const item = await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } });
+    expect(item.matchStatus).toBe("matched");
+    const links = await db.prisma.ingredientFlag.findMany({
+      where: { ingredientId: item.ingredientId! },
+      include: { flag: true },
+    });
+    expect(links).toEqual([
+      expect.objectContaining({
+        productCategory: null,
+        flag: expect.objectContaining({ code: "lookup-gluten", categoryScope: null }),
+      }),
+    ]);
+    expect(await db.prisma.preferenceFlag.findUnique({ where: { code: "lookup-not-in-catalog" } })).toBeNull();
+    expect(await db.prisma.userPreference.count()).toBe(0);
+  });
+
+  it("writes the parent flag when the reply includes a child code", async () => {
+    await db.prisma.preferenceFlag.createMany({
+      data: [
+        { code: "lookup-gluten", label: "Gluten", categoryScope: "food" },
+        { code: "lookup-gluten:wheat", label: "Wheat", categoryScope: null },
+      ],
+    });
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    stubFetch([proposal("Niacinamide", { flags: ["lookup-gluten:wheat"] })]);
+
+    await runLookup(capture.id);
+
+    const modelCall = fetchMock.mock.calls.find((call) => String(call[0]).endsWith("/chat/completions"));
+    expect(JSON.parse(JSON.parse(modelCall?.[1].body).messages.at(-1).content).catalog).toEqual([
+      { code: "lookup-gluten", label: "Gluten" },
+      { code: "lookup-gluten:wheat", label: "Wheat" },
+    ]);
+
+    const item = await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } });
+    expect(item.matchStatus).toBe("matched");
+    const links = await db.prisma.ingredientFlag.findMany({
+      where: { ingredientId: item.ingredientId! },
+      orderBy: { flag: { code: "asc" } },
+      include: { flag: true },
+    });
+    expect(links.map((link) => ({
+      code: link.flag.code,
+      productCategory: link.productCategory,
+    }))).toEqual([
+      { code: "lookup-gluten", productCategory: "food" },
+      { code: "lookup-gluten:wheat", productCategory: null },
+    ]);
+  });
+
+  it("stores the ingredient when flags are omitted or empty", async () => {
+    const omitted = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    stubFetch([proposal("Niacinamide")]);
+    await runLookup(omitted.id);
+    const omittedView = await domain.getCapture(OWNER, omitted.id);
+    expect(omittedView.items[0]).toMatchObject({ matchStatus: "matched" });
+    expect(omittedView.items[0]?.ingredient?.flags).toEqual([]);
+
+    const empty = await createCapture({ items: [{ rawToken: "Panthenol", matchStatus: "unknown" }] });
+    stubFetch(
+      [proposal("Panthenol", { displayName: "Panthenol", flags: [] })],
+      "<p>Panthenol is a moisturizer.</p>",
+    );
+    await runLookup(empty.id);
+    const emptyView = await domain.getCapture(OWNER, empty.id);
+    expect(emptyView.items[0]).toMatchObject({ rawToken: "Panthenol", matchStatus: "matched" });
+    expect(emptyView.items[0]?.ingredient?.flags).toEqual([]);
+  });
+
+  it("returns enabledByUser true only for a flag this user has enabled", async () => {
+    const parent = await db.prisma.preferenceFlag.create({
+      data: { code: "lookup-gluten", label: "Gluten", categoryScope: "food" },
+    });
+    await db.prisma.preferenceFlag.create({
+      data: { code: "lookup-gluten:wheat", label: "Wheat", categoryScope: "food" },
+    });
+    await db.prisma.userPreference.create({ data: { userId: OWNER, flagId: parent.id } });
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    stubFetch([proposal("Niacinamide", { flags: ["lookup-gluten:wheat"] })]);
+
+    await runLookup(capture.id);
+
+    const view = await domain.getCapture(OWNER, capture.id);
+    expect(view.items[0]?.ingredient?.flags).toEqual([
+      expect.objectContaining({ code: "lookup-gluten", label: "Gluten", enabledByUser: true }),
+      expect.objectContaining({ code: "lookup-gluten:wheat", label: "Wheat", enabledByUser: false }),
+    ]);
   });
 });

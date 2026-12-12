@@ -10,8 +10,9 @@ Rules:
 1. Return only the ingredient names, in label order, separated by commas.
 2. Fix OCR misreads where a digit or symbol replaced a letter: 0 -> o, 1 -> l or i, 3 -> e, 5 -> s, 8 -> b. Only fix it when the result is a real ingredient word.
 3. Keep multi-word ingredient names together (Shea Butter, Coconut Oil, Sodium Laureth Sulfate).
-4. Drop anything that is not an ingredient: brand names, warnings, directions, net weight.
-5. Never add an ingredient that is not on the label.
+4. Split ingredients grouped in parentheses or brackets into separate names. The group name and each name inside are their own comma-separated ingredients, with the parentheses and brackets removed. Artificial food coloring (Red 40, Blue #1) becomes Artificial food coloring, Red 40, Blue #1. Fragrance (Parfum, Limonene) becomes Fragrance, Parfum, Limonene. A color such as Red 40, Yellow 5, or Blue 1 is never left inside the coloring name.
+5. Drop anything that is not an ingredient: brand names, warnings, directions, net weight.
+6. Never add an ingredient that is not on the label.
 Reply with the list only, no other words.`;
 
 const EXAMPLE_LABEL =

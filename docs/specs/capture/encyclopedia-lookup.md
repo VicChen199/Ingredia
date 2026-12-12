@@ -10,10 +10,12 @@ A scan can leave a real ingredient `unknown` because the encyclopedia has no ali
 ## Where it lives
 
 - `apps/web/app/api/captures/[id]/lookup/route.ts` — the HTTP endpoint. It claims the capture, runs the lookup, and returns the finished capture.
-- `packages/domain/src/encyclopedia-lookup.ts` — the claim, the alias link, the reply checks, the citation-address check, and the row writes. `normalize` stays in `packages/domain/src/process.ts`.
+- `packages/domain/src/encyclopedia-lookup.ts` — the claim, the alias link, the reply checks, the citation-address check, the preference-flag catalog read, and the row writes. `normalize` stays in `packages/domain/src/process.ts`.
 - `packages/services/src/encyclopedia-lookup.ts` — `completeEncyclopediaLookup` and `downloadCitationPage`. The route injects them. Domain does not import services.
 - `packages/domain/src/capture-read.ts` — `lookupStatus` and `lookupStartedAt` on the capture read.
 - `packages/db/prisma/schema.prisma` and `packages/db/prisma/migrations/0004_lookup_status.sql` — the lookup columns.
+- `apps/web/components/analyze-panel.tsx` — the explicit lookup action, waiting text, and finished capture display.
+- `apps/web/components/ingredient-sources.tsx` — evidence and regulatory entries in the ingredient breakdown.
 - `tests/integration/encyclopedia-lookup.test.ts` — route and runner coverage on PGlite. `fetch` is stubbed.
 
 ## Behavior
@@ -30,23 +32,25 @@ The route then calls `runEncyclopediaLookup(captureId, userId, completeEncyclope
 
 On every exit for a capture that user owns, including a thrown error, the runner sets `lookupStatus` to `finished`. A `userId` that does not own the capture writes nothing and does not change the owner's `lookupStatus`. A throw that escapes the runner, and a throw from `getCapture` after the finish write, both return `500` `LOOKUP_FAILED` with message `the lookup could not be finished`. The claim is not reverted. The client does not see `CaptureReadError`.
 
-A page HTTP 500, a download timeout, a refused URL, a missing quote, and an unset `LLM_BASE_URL` are finished runs: `200` and the capture, with those tokens still `unknown`.
+A page HTTP 500, a download timeout, a refused URL, a page that does not name the ingredient, and no lookup model URL are finished runs: `200` and the capture, with those tokens still `unknown`.
 
 The runner reloads the capture by `{ id: captureId, userId }`. If it is missing, it returns. It reloads `unknown` items.
 
-1. An unknown token whose normalized alias points at exactly one ingredient is linked (`matched`, that id) and is not sent to the model. If the alias points at more than one ingredient, the item stays `unknown` and is not sent.
+1. An unknown token whose normalized alias points at exactly one ingredient is linked (`matched`, that id) and is not sent to the model. Linking that alias does not write `IngredientFlag` rows. If the alias points at more than one ingredient, the item stays `unknown` and is not sent.
 2. If no unknown tokens remain for the model, the run finishes.
-3. If `LLM_BASE_URL` is unset, the run finishes without a network call. Unlinked unknowns stay unknown.
-4. One `POST {LLM_BASE_URL}/chat/completions` is sent for the remaining tokens. The model is `LLM_MODEL` or `generate`, `temperature` is `0`, the timeout is 20 seconds, and `OPENAI_API_KEY` is sent as a bearer token when it is set. The same names are used by label cleanup. The web process reads them from `apps/web/.env.local`.
+3. If `LOOKUP_LLM_BASE_URL` and `LLM_BASE_URL` are both unset, the run finishes without a network call. Unlinked unknowns stay unknown.
+4. One `POST {base}/chat/completions` is sent for the remaining tokens. The request does not send `temperature`. The timeout is 45 seconds. The prompt tells the model that each citation URL is downloaded once with no browser, and not to cite a page that shows a CAPTCHA, a browser check, or a login wall. A non-empty `LOOKUP_` name overrides its shared pair for this call only: the base URL is `LOOKUP_LLM_BASE_URL` or else `LLM_BASE_URL`; the bearer token is `LOOKUP_OPENAI_API_KEY` or else `OPENAI_API_KEY` when one is set; the model is `LOOKUP_LLM_MODEL` or else `LLM_MODEL` or else `generate`. Blank values count as unset. Label cleanup does not read the `LOOKUP_` names. The web process reads them from `apps/web/.env.local`. Before that call, the run reads the current `PreferenceFlag` rows (`code`, `label`, `categoryScope`). The user message is JSON `{ tokens, catalog }`. `catalog` is those rows as `{ code, label }`, ordered by `code`. `categoryScope` is not sent. The system prompt does not list flag codes. It says `flags` is an array of code strings copied from that catalog, or an empty array when none apply, that a code is never invented, that a code containing a colon also includes the parent code (the part before the first colon) when that parent is in the catalog, and that an ingredient is still valid when `flags` is empty or omitted.
 5. On HTTP 429 the call waits 10 seconds and retries once. There is no wait before the first call. A second 429, a timeout, or a body that is not the ingredients object finishes with no new rows.
-6. Every allowed http(s) URL on the shaped proposals is downloaded at once. Each download has a 10-second timeout and a 1,000,000-byte cap. Any other scheme, a URL with credentials, `localhost`, a `.local` name, and a private, link-local, or metadata address is refused in domain before the download. A non-200 drops that citation. Redirects are not followed. The download is not retried. A network failure inside `downloadCitationPage` returns `null`.
-7. A proposal is kept only when the evidence quote is a case-sensitive substring of the page text after tags are removed and whitespace is collapsed. The quote is collapsed the same way. A missing evidence quote, or a page that cannot be used, writes nothing for that token. When the evidence quote is on the page and the regulatory quote is missing, the regulatory object is absent, or the regulatory quote is not on its page, the ingredient is written without a regulatory row.
+6. Every allowed http(s) URL on the shaped proposals is downloaded at once. Each download has a 10-second timeout and a 1,000,000-byte cap. Any other scheme, a URL with credentials, `localhost`, a `.local` name, and a private, link-local, or metadata address is refused in domain before the download. A non-200 drops that citation, except a 301, 302, 303, 307, or 308 with a Location header. That Location is resolved against the requested URL and checked with the same address rules. One such redirect is followed. A second redirect is not followed. A refused redirect drops that citation. The download is not retried. A network failure inside `downloadCitationPage` returns `null`.
+7. The model does not supply a quote. After tags are removed and whitespace is collapsed, the evidence quote is the first sentence that contains the label token or the display name, compared case-insensitively. The stored characters stay as they appear on the page. A sentence longer than 400 characters is cut to a window of at most 400 characters around that name, and that window stays a substring of the collapsed page. A page that cannot be used, or that does not name the ingredient, writes nothing for that token. The regulatory quote is chosen the same way from the regulatory page. When that page cannot be used or does not name the ingredient, or `regulatory` is absent, the ingredient is written without a regulatory row. `sourceUrl` is the final page URL after the one redirect. The stored quote remains a case-sensitive substring of the collapsed page.
 
-`completeEncyclopediaLookup` returns the `ingredients` array, or `null`. The array is the JSON object in the chat completion message, not the HTTP envelope. Each element is checked on its own. A bad element drops that token. `regulatory` may be `null` or omitted. `profileSummary` is stored as `IngredientProfile.summary`.
+A flag decision does not drop an ingredient. After the evidence quote is accepted, `flags` is filtered against the catalog loaded for this run. A code is kept only when, after trim, it equals a `code` in that catalog. Entries that are not strings, duplicates, and unknown codes are dropped. An unknown code does not create a `PreferenceFlag` row and does not add its parent. If a kept code contains a colon and the parent code (the part before the first colon) is in that same catalog, the parent is included even when the model omitted it. Omitted `flags`, an empty array, or a list that filters to nothing still stores the ingredient.
+
+`completeEncyclopediaLookup` returns the `ingredients` array, or `null`. The array is the JSON object in the chat completion message, not the HTTP envelope. Each element is checked on its own. A bad element drops that token. `flags` is not part of that check. `regulatory` may be `null` or omitted. `profileSummary` is stored as `IngredientProfile.summary`.
 
 One transaction per kept token writes:
 
-- `Ingredient`. `displayName` comes from the reply. `slug` is the normalized display name with spaces turned into hyphens. A slug that already exists leaves that token `unknown` and does not attach citations to the existing row.
+- `Ingredient`. `displayName` comes from the reply. `slug` is the normalized display name with spaces turned into hyphens. A slug that already exists leaves that token `unknown` and does not attach citations or flags to the existing row.
 - `IngredientAlias`. The name is the label token, `nameType` is `common`, and `normalized` comes from `normalize` in `packages/domain`.
 - `IngredientProfile`. `originSummary` is `plant`, `synthetic`, `animal`, `mineral`, or `mixed`. `manufacturerUse` and `summary` are non-empty after trim. An invalid profile drops the token.
 - `Evidence`. One row. `claimType` is `safety`, `function`, or `controversy`. `publishedOn` is null. `sourceQuote` is stored and is never selected by the read API. `strength` is set from the evidence publisher after trim and case-folding:
@@ -54,9 +58,10 @@ One transaction per kept token writes:
   - `moderate` when the publisher contains the whole word `journal`
   - `limited` otherwise
 - `RegulatoryStatus`, only when its quote was on its page. `jurisdiction` matches `^[A-Z]{2,8}$`. `statusText`, `authority`, `sourceUrl`, and `sourceQuote` are non-empty. `asOfDate` is the UTC calendar date of the write.
+- `IngredientFlag`, one row per kept code, in that same transaction. `productCategory` is that flag's `categoryScope`, including null. The capture item still becomes `matched`.
 - `CaptureItem` for that `captureId` and `sortOrder`, and only while it is still `unknown`: `matched` and the new `ingredientId`. If that update does not apply, the transaction rolls back.
 
-No preference flags are written. The model cannot add a token that was not on the capture.
+The model cannot add a token that was not on the capture. The lookup does not create `PreferenceFlag` rows, does not write `UserPreference`, and does not change flags on an ingredient that already exists.
 
 Reply shape:
 
@@ -73,26 +78,31 @@ Reply shape:
         "claimType": "function",
         "summary": "Used as a cosmetic skin-conditioning agent.",
         "publisher": "U.S. Food and Drug Administration",
-        "url": "https://example.test/niacinamide",
-        "quote": "niacinamide is used as a skin-conditioning agent"
+        "url": "https://example.test/niacinamide"
       },
       "regulatory": {
         "jurisdiction": "US",
         "statusText": "Permitted as a cosmetic ingredient.",
         "authority": "U.S. Food and Drug Administration",
-        "url": "https://example.test/niacinamide",
-        "quote": "niacinamide is used as a skin-conditioning agent"
-      }
+        "url": "https://example.test/niacinamide"
+      },
+      "flags": []
     }
   ]
 }
 ```
 
-`regulatory` may be `null` or omitted.
+`regulatory` may be `null` or omitted. `flags` is an array of catalog code strings, an empty array, or omitted. An empty list still stores the ingredient.
 
 ### Screen
 
 `lookupStatus` and `lookupStartedAt` are on `GET /api/captures`, `GET /api/captures/:id`, and the finished lookup `200`. `lookupStatus` is `idle`, `running`, or `finished`. `lookupStartedAt` is an ISO string, or `null` when a lookup has not been claimed. The screen uses both to decide whether to show the lookup button. It does not poll. A dropped proposal stays `unknown` with `ingredient: null`. Evidence and regulatory rows in the response follow [evidence and regulatory status](../encyclopedia/evidence-and-regulatory.md). `sourceQuote` stays internal.
+
+Analyze remains one press followed by one detail fetch. It does not start a lookup. Once a parsed capture is loaded, **Look up unknown ingredients** appears if any item is `unknown` and `lookupStatus` is `idle` or `finished`. Matched and ambiguous items alone do not show the button. A `running` capture hides it until `lookupStartedAt` is at least 3 minutes old; a local timer restores it so the user can reclaim the lookup. Opening a running capture sends no lookup request or additional GET.
+
+Pressing the button sends `POST /api/captures/:id/lookup` with no body and replaces the button with **Looking up ingredients…** for the duration of that request. A `200` capture with `lookupStatus: "finished"` replaces the displayed capture directly, without a follow-up GET. New matches use the existing name, profile summary, and evidence display. Each regulatory entry displays one line with `jurisdiction`, `statusText`, and `authority` in API order. The authority is linked only when `sourceUrl` is http(s). `sourceQuote` is never rendered. A finished capture with unknown rows still displays **Not in encyclopedia** and offers the button again.
+
+A `200` `{ "lookupStatus": "idle" }` ends the wait without polling. A `409` `LOOKUP_IN_PROGRESS` hides the button without an error toast or polling; because the error response contains no claim timestamp, the screen uses the request time for its local 3-minute reclaim window. `500` `LOOKUP_FAILED` displays the error without interpreting the body as a capture or loading it again. A later capture load reads the server's finished state. A lookup response updates only its own capture if that capture is still displayed.
 
 ## Examples
 
@@ -102,24 +112,33 @@ Reply shape:
 | Another user's capture | `404` `CAPTURE_NOT_FOUND`. |
 | Status is `uploaded` | `409` `CAPTURE_NOT_PARSED`. The row stays `uploaded`. `fetch` is not called. |
 | Parsed, and every item is `matched` or `ambiguous` | `200` `{ "lookupStatus": "idle" }`. The row stays `idle` and `lookupStartedAt` stays null. |
-| One `unknown` token, and the evidence and regulatory quotes are on the fetched page | `200` and the capture. `lookupStatus` is `finished`. The token is `matched`. The body has no `sourceQuote`. |
+| One `unknown` token, and the fetched evidence and regulatory pages each name the ingredient | `200` and the capture. `lookupStatus` is `finished`. The token is `matched`. The body has no `sourceQuote`. The stored quote is the page sentence, not text from the model. |
 | `lookupStatus` is `running` and `lookupStartedAt` is less than 3 minutes ago | `409` `LOOKUP_IN_PROGRESS`. `fetch` is not called. |
 | Non-empty body | `400` `LOOKUP_BODY_NOT_ALLOWED`. |
 | `running` and `lookupStartedAt` is older than 3 minutes | The claim succeeds. `200` and `lookupStatus` `finished`. |
 | `finished`, and an unknown item remains | Another lookup runs. `200` and the finished capture. |
 | The injected download throws | The runner sets `lookupStatus` to `finished`, then the route returns `500` `LOOKUP_FAILED`. |
-| Evidence quote missing | No ingredient row. The token stays `unknown`. |
-| Regulatory quote not on the page, or `regulatory` omitted | Evidence is stored. No regulatory row. |
+| Evidence page does not name the ingredient | No ingredient row. The token stays `unknown`. |
+| Regulatory page does not name the ingredient, or `regulatory` omitted | Evidence is stored. No regulatory row. |
+| Evidence URL redirects once to an allowed page that names the ingredient | The token is `matched`. `sourceUrl` is the final URL. The quote is a sentence from that page. |
+| Redirect target is a private address | That target is not fetched. The token stays `unknown`. |
+| The redirect target is itself a redirect | The second redirect is not followed. The token stays `unknown`. |
 | Publisher `FDA`, `Journal of Food Science`, `Trade Association` | Strength `strong`, `moderate`, `limited`. |
 | One valid element and one invalid element | The valid token is stored. The invalid token stays `unknown`. |
 | Message is not the ingredients object | No new rows. `lookupStatus` is `finished`. |
 | First model response is 429, the retry is 200 | Rows are written after the one retry. |
 | Both model responses are 429 | No new rows. `lookupStatus` is `finished`. |
-| `LLM_BASE_URL` unset | `fetch` is not called. Unknowns stay unknown. `lookupStatus` is `finished`. |
+| `LOOKUP_LLM_BASE_URL` and `LLM_BASE_URL` both unset | `fetch` is not called. Unknowns stay unknown. `lookupStatus` is `finished`. |
+| `LOOKUP_LLM_BASE_URL`, `LOOKUP_OPENAI_API_KEY`, and `LOOKUP_LLM_MODEL` set | The model call uses those three. The shared `LLM_` names stay unused for this call. |
+| A `LOOKUP_` name blank, its `LLM_` pair set | That setting uses the shared value. |
 | Evidence URL is a private address | That URL is not fetched. The token stays `unknown`. |
 | Page status 500, or the download times out | The token stays `unknown`. The page is not downloaded again. |
-| Display-name slug already exists | The token stays `unknown`. The existing row gains no citation. |
-| Normalized alias already points at one ingredient | The item is `matched` to that ingredient. The model is not called. |
+| Display-name slug already exists | The token stays `unknown`. The existing row gains no citation and no flag. |
+| Normalized alias already points at one ingredient | The item is `matched` to that ingredient. The model is not called. That ingredient's flags stay as they were. |
+| Reply `flags` include one catalog code and one unknown code | The ingredient is stored and the item is `matched`. Only the known code is linked. The unknown code is not a `PreferenceFlag`. |
+| Reply `flags` is a child code whose parent is in the catalog | `IngredientFlag` rows exist for the child and the parent. `productCategory` is each flag's `categoryScope`. |
+| `flags` omitted or `[]` | The ingredient is stored. Its flag list is empty. |
+| The caller enabled the parent, and the reply includes only the child | The returned capture lists the parent with `enabledByUser` true and the child with `enabledByUser` false. |
 | `userId` does not own the capture | No write. The owner's `lookupStatus` is unchanged. |
 | A later capture is processed with the kept name | `processCapture` returns `matched` for that token. No second lookup. |
 | Download function throws | The promise rejects. `lookupStatus` is `finished`. |
@@ -129,6 +148,8 @@ Reply shape:
 - `pnpm exec vitest run tests/integration/encyclopedia-lookup.test.ts tests/integration/capture-read.test.ts`
 - `pnpm test`, `pnpm typecheck`, and `pnpm build`.
 - With `pnpm dev` running, `POST /api/captures/<parsed-id>/lookup` with no body. A capture with no unknown items returns `{ "lookupStatus": "idle" }`. A capture with an unknown item returns the capture when the lookup finishes, with `lookupStatus` `finished`. An unsigned request returns `401`.
+- In a browser, analyze a label with a known and an unknown ingredient. Confirm one process POST and one detail GET, no automatic lookup, and **Not in encyclopedia** on the unknown row. Press the lookup button once with a stubbed completion: confirm the waiting text during the POST, then a new match with its profile, sources, and regulatory line. Confirm dropped tokens stay unknown and the lookup button returns. Confirm no follow-up GET or polling, and no lookup button when all rows are matched or ambiguous.
+- Open a capture whose detail already says `running`: confirm no polling or automatic lookup, and that the button returns at the 3-minute timestamp. Confirm `409` hides the button without a failure toast, `200` idle does not poll, and `500` displays its error without replacing the capture.
 
 ## Constraints & decisions
 
@@ -137,10 +158,11 @@ Reply shape:
 - `ambiguous` items are not sent to the model.
 - A kept miss becomes a global encyclopedia ingredient. The next scan matches it through the alias.
 - No new npm dependency. Shape checks are plain TypeScript.
-- A citation is stored only when its quote is on the fetched page. A page download is one attempt. A later press starts a new lookup, including a new model call.
+- A citation is stored only when its quote is copied from the fetched page and is a substring of that page. One redirect is followed when its target passes the address check. A second redirect is not followed. A failed page download is not retried. A later press starts a new lookup, including a new model call.
 - The address check reads the URL host. It does not resolve DNS.
-- There is no settings screen and no model key in Postgres. The three model names stay server-only and are not prefixed with `NEXT_PUBLIC_`.
+- There is no settings screen and no model key in Postgres. The shared model names and the `LOOKUP_` overrides stay server-only and are not prefixed with `NEXT_PUBLIC_`. Label cleanup keeps reading `LLM_BASE_URL`, `OPENAI_API_KEY`, and `LLM_MODEL`.
+- Flag codes come from the `PreferenceFlag` rows read for that run. The prompt does not hardcode them. A new ingredient may gain `IngredientFlag` rows. An existing ingredient's flags stay as they were. `UserPreference` is not written.
 
 ## Out of scope
 
-The Analyze button, its waiting text, and the regulatory line in the breakdown. Capture read owns the response fields this route returns. Label cleanup owns the ingredient-list model call. The queue and the worker are unchanged.
+Automatic lookup after Analyze and background polling. Capture read owns the response fields this route returns. Label cleanup owns the ingredient-list model call. The queue and the worker are unchanged. Seeding `PreferenceFlag` and enabling or disabling a user's preferences are unchanged.
