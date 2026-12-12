@@ -7,3 +7,4 @@ Working plans for a track. A plan is the session's map of the work. The spec is 
 | [google-authjs-sessions](google-authjs-sessions.md) | Implemented. The current contract is [`../auth.md`](../auth.md) |
 | [catalog-row-inventory](catalog-row-inventory.md) | Seed rows for the current demo catalog, including evidence and US/EU status |
 | [signature-category-rows](signature-category-rows.md) | Seed rows added for frozen meals, chips, candy, skincare, cleaners, and lipstick. Builds on the inventory |
+| [encyclopedia-miss-backfill](encyclopedia-miss-backfill.md) | Background fill-in for label tokens the alias match left unknown |
