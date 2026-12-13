@@ -575,7 +575,7 @@ describe("runEncyclopediaLookup", () => {
     expect(await db.prisma.ingredientAlias.count()).toBe(0);
     expect(await db.prisma.evidence.count()).toBe(0);
     const item = await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } });
-    expect(item).toMatchObject({ matchStatus: "unknown" });
+    expect(item).toMatchObject({ matchStatus: "matched" });
     expect(item.ingredientId).toEqual(expect.any(String));
     const ingredient = await db.prisma.ingredient.findUniqueOrThrow({
       where: { id: item.ingredientId! },
@@ -851,7 +851,7 @@ describe("runEncyclopediaLookup", () => {
     });
   });
 
-  it("does not fetch a private address and leaves the token unknown", async () => {
+  it("does not fetch a private address and marks the preview matched", async () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
     stubFetch([proposal("Niacinamide", {
       regulatory: null,
@@ -868,11 +868,11 @@ describe("runEncyclopediaLookup", () => {
     expect(await db.prisma.ingredientAlias.count()).toBe(0);
     expect(await db.prisma.evidence.count()).toBe(0);
     expect(await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } })).toMatchObject({
-      matchStatus: "unknown",
+      matchStatus: "matched",
     });
   });
 
-  it("leaves the token unknown when the page returns 500 and does not download again", async () => {
+  it("marks the preview matched when the page returns 500 and does not download again", async () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
     configureModel();
     const pageUrls: string[] = [];
@@ -891,7 +891,7 @@ describe("runEncyclopediaLookup", () => {
     expect(await db.prisma.ingredientAlias.count()).toBe(0);
     expect(await db.prisma.evidence.count()).toBe(0);
     expect(await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } })).toMatchObject({
-      matchStatus: "unknown",
+      matchStatus: "matched",
     });
   });
 
@@ -1106,7 +1106,7 @@ describe("runEncyclopediaLookup", () => {
     expect(await db.prisma.ingredient.count()).toBe(1);
     expect(await db.prisma.ingredientAlias.count()).toBe(0);
     expect(await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } })).toMatchObject({
-      matchStatus: "unknown",
+      matchStatus: "matched",
     });
   });
 
@@ -1225,7 +1225,7 @@ describe("runEncyclopediaLookup", () => {
     stubFetch([proposal("Niacinamide", { flags: ["lookup-gluten"] })], "<p>Water is a solvent.</p>");
     await runLookup(capture.id);
     const preview = await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } });
-    expect(preview.matchStatus).toBe("unknown");
+    expect(preview.matchStatus).toBe("matched");
 
     fetchMock.mockReset();
     stubFetch([proposal("Niacinamide", { flags: ["lookup-not-a-flag"] })]);

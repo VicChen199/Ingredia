@@ -80,7 +80,11 @@ replies with one line: the label's ingredient names in label order, separated
 by commas, with OCR misreads fixed (`Butt3r` → `Butter`), multi-word names
 kept together, bracketed sub-ingredients listed as their own names
 (`Fragrance (Parfum, Limonene)` → `Fragrance, Parfum, Limonene`;
-`Artificial food coloring (Red 40, Blue #1)` → `Artificial food coloring, Red 40, Blue #1`), and anything
+`Artificial food coloring (Red 40, Blue #1)` → `Artificial food coloring, Red 40, Blue #1`;
+`dough conditioners (sodium stearoyl lactylate, DATEM, ascorbic acid)` → `dough conditioners, sodium stearoyl lactylate, DATEM, ascorbic acid`),
+notes surrounding an ingredient removed (`salt (manufactured on shared equipment with milk)` → `salt`;
+`Contains 2% or less of: yeast, soybean oil` → `yeast, soybean oil`;
+a bare `Manufactured on equipment that also processes soy` dropped), and anything
 that is not an ingredient dropped (brand names, "may contain" warnings, net
 weight). Cleanup runs before the Capture's status is claimed, on pasted text
 and OCR text alike; OCR text has already had its line breaks and
@@ -102,9 +106,17 @@ matched, safe, or flagged; matching and everything after it reads the
 database.
 
 **Tokenizing.** Text up to and including the first `Ingredients:` label is
-dropped. The text is split on commas, semicolons, and line breaks that are not
-inside parentheses, so `Fragrance (Parfum, Limonene)` stays one token. Tokens
-are trimmed, a trailing period is dropped, and empty tokens are discarded.
+dropped. The text is split on commas, semicolons, and line breaks. A matched
+parenthesis or bracket group is then opened: the name before the group and
+each name inside it, including a nested group, become their own tokens.
+`Fragrance (Parfum, Limonene)` is three tokens. `dough conditioners (sodium stearoyl lactylate, DATEM, ascorbic acid)` is four.
+An unmatched bracket does not swallow later ingredients. A note that is not an
+ingredient is removed. `manufactured on ...`, `processed on ...`, `produced on ...`,
+and `made on ...` are dropped. A lead-in `contains less than ...` or
+`contains 2% or less of ...` is removed and the ingredient names after it are
+kept. `salt (manufactured on shared equipment with milk)` is `salt`.
+`Contains 2% or less of: yeast, soybean oil` is `yeast` and `soybean oil`.
+Tokens are trimmed, a trailing period is dropped, and empty tokens are discarded.
 
 `raw_token` is the token as parsed: the cleaned name when cleanup ran, the
 original spelling otherwise. `Capture.raw_text` always keeps the uncleaned
@@ -151,7 +163,8 @@ ingredient breakdown structure are unchanged.
 | Own `uploaded` Capture, `text: "Water, Wheat, Parfum"` | Image is not read. Three items in order: `unknown`, `matched` (wheat), `matched` (fragrance). |
 | OCR text `"Acme Shampoo\nIngredients: Water, Sodium Laureth\nSulfate."` | Three items: `Acme Shampoo`, `Water`, `Sodium Laureth Sulfate`. |
 | `text: "Ingredients: Coconut Oil; Crème."` | Two items: `Coconut Oil` → `matched`; `Crème` normalizes to `creme` → `unknown`. |
-| `text: "Fragrance (Parfum, Limonene)"`, no model configured | One item; normalizes to `fragrance parfum limonene` → `unknown`. |
+| `text: "Fragrance (Parfum, Limonene)"`, no model configured | Three items: `Fragrance`, `Parfum`, `Limonene`, each matched on its own. |
+| `text: "dough conditioners (sodium stearoyl lactylate, DATEM), salt (manufactured on shared equipment with milk). Contains 2% or less of: yeast. Manufactured on equipment that also processes soy."` | Five items: `dough conditioners`, `sodium stearoyl lactylate`, `DATEM`, `salt`, `yeast`. The facility notes are gone. |
 | `text: "Fragrance (Parfum, Limonene)"`, model configured | Three items: `Fragrance`, `Parfum`, `Limonene`, each matched on its own. |
 | `text: "Artificial food coloring (Red 40, Blue #1)"`, model configured | Three items: `Artificial food coloring`, `Red 40`, `Blue #1`. `Blue #1` normalizes to `blue 1`. |
 | Model configured, `text: "Brand X Lotion INGREDIENTS: Aqua, Shea Butt3r; Parfum. Keep out of reach of children."` | Three items: `Aqua`, `Shea Butter`, `Parfum`. |

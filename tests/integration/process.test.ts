@@ -315,13 +315,13 @@ describe("POST /api/captures/:id/process", () => {
     ]);
   });
 
-  it("keeps commas inside parentheses in one token", async () => {
+  it("splits a parenthetical ingredient group into its own tokens", async () => {
     const captureId = await createCapture();
 
     const response = await processRequest(captureId, { text: "Fragrance (Parfum, Limonene), Wheat" });
 
     const body = (await response.json()) as ProcessBody;
-    expect(body.items.map((item) => item.rawToken)).toEqual(["Fragrance (Parfum, Limonene)", "Wheat"]);
+    expect(body.items.map((item) => item.rawToken)).toEqual(["Fragrance", "Parfum", "Limonene", "Wheat"]);
   });
 
   it.each([

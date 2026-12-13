@@ -82,6 +82,7 @@ export interface CaptureItemDetail {
     } | null;
     evidence: IngredientEvidence[];
     regulatoryStatuses: IngredientRegulatoryStatus[];
+    hasAlias: boolean;
     flags: Array<{
       id: string;
       code: string;
@@ -91,6 +92,14 @@ export interface CaptureItemDetail {
       enabledByUser: boolean;
     }>;
   } | null;
+}
+
+function itemNeedsLookup(item: CaptureItemDetail): boolean {
+  if (item.matchStatus === "unknown") return true;
+  return item.matchStatus === "matched"
+    && item.ingredient !== null
+    && !item.ingredient.hasAlias
+    && item.ingredient.evidence.length === 0;
 }
 
 export interface CaptureDetail extends CaptureSummary {
@@ -295,7 +304,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
     && (postInFlight || lookupRunning || pollingThis);
   const canLookup = selectedCapture?.id === selectedCaptureId &&
     selectedCapture?.status === "parsed" &&
-    selectedCapture.items.some((item) => item.matchStatus === "unknown") &&
+    selectedCapture.items.some(itemNeedsLookup) &&
     !showLookupWait && !loadingDetail && !analyzing;
 
   const watchLookup = (id: string, requestedAt: string, deadlineAt: string | null) => {
@@ -316,7 +325,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
     console.info("[lookup] button clicked", {
       captureId: id,
       unknown: selectedCapture?.items
-        .filter((item) => item.matchStatus === "unknown")
+        .filter(itemNeedsLookup)
         .map((item) => item.rawToken) ?? [],
     });
     setPendingLookups((current) => new Set(current).add(id));

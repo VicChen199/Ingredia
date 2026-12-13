@@ -9,11 +9,24 @@ describe("ingredient text parsing", () => {
       .toEqual(["Water (purified", "Glycerin", "Parfum"]);
   });
 
-  it("keeps properly nested lists together and handles unmatched or mismatched closers", () => {
+  it("splits nested parenthetical groups into their own ingredients", () => {
     expect(tokenize("Water, Fragrance (Parfum, Blend [Limonene, Citral]), Glycerin"))
-      .toEqual(["Water", "Fragrance (Parfum, Blend [Limonene, Citral])", "Glycerin"]);
+      .toEqual(["Water", "Fragrance", "Parfum", "Blend", "Limonene", "Citral", "Glycerin"]);
+    expect(tokenize("dough conditioners (sodium stearoyl lactylate, DATEM, ascorbic acid), salt"))
+      .toEqual(["dough conditioners", "sodium stearoyl lactylate", "DATEM", "ascorbic acid", "salt"]);
     expect(tokenize("Water], Glycerin [plant), Citric Acid"))
       .toEqual(["Water]", "Glycerin [plant)", "Citric Acid"]);
+  });
+
+  it("drops facility notes and keeps the ingredient a contains-less-than note introduces", () => {
+    expect(tokenize("salt (manufactured on shared equipment with milk), yeast"))
+      .toEqual(["salt", "yeast"]);
+    expect(tokenize("Contains 2% or less of: yeast, soybean oil. Manufactured on equipment that also processes soy."))
+      .toEqual(["yeast", "soybean oil"]);
+    expect(tokenize("wheat flour, contain less than 2% of: spice. Produced on shared equipment."))
+      .toEqual(["wheat flour", "spice"]);
+    expect(tokenize("soy lecithin manufactured on equipment that also processes peanuts, salt"))
+      .toEqual(["soy lecithin", "salt"]);
   });
 
   it("retains nutrition and bottler text alongside the ingredient list", () => {

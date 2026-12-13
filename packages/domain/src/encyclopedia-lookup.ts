@@ -384,14 +384,21 @@ async function linkOpenSlug(
   if (existing.aliases.length > 0) return "published";
   const updated = await prisma.captureItem.updateMany({
     where: { captureId, sortOrder: item.sortOrder, matchStatus: "unknown", ingredientId: null },
-    data: { ingredientId: existing.id },
+    data: { ingredientId: existing.id, matchStatus: "matched" },
   });
   if (updated.count === 1) return { ingredientId: existing.id, displayName: existing.displayName };
   const current = await prisma.captureItem.findUnique({
     where: { captureId_sortOrder: { captureId, sortOrder: item.sortOrder } },
     select: { ingredientId: true, matchStatus: true },
   });
-  if (current?.matchStatus === "unknown" && current.ingredientId === existing.id) {
+  if (current?.ingredientId !== existing.id) return null;
+  if (current.matchStatus === "unknown") {
+    await prisma.captureItem.updateMany({
+      where: { captureId, sortOrder: item.sortOrder, matchStatus: "unknown", ingredientId: existing.id },
+      data: { matchStatus: "matched" },
+    });
+  }
+  if (current.matchStatus === "unknown" || current.matchStatus === "matched") {
     return { ingredientId: existing.id, displayName: existing.displayName };
   }
   return null;
@@ -436,7 +443,7 @@ async function writePreview(
       });
       const updated = await tx.captureItem.updateMany({
         where: { captureId, sortOrder: item.sortOrder, matchStatus: "unknown", ingredientId: null },
-        data: { ingredientId: ingredient.id },
+        data: { ingredientId: ingredient.id, matchStatus: "matched" },
       });
       if (updated.count !== 1) throw new LookupItemChanged();
       return { ingredientId: ingredient.id, displayName: profile.displayName };
@@ -490,7 +497,12 @@ async function promotePreview(
         });
       }
       const updated = await tx.captureItem.updateMany({
-        where: { captureId, sortOrder: item.sortOrder, matchStatus: "unknown" },
+        where: {
+          captureId,
+          sortOrder: item.sortOrder,
+          ingredientId,
+          matchStatus: { in: ["unknown", "matched"] },
+        },
         data: { matchStatus: "matched" },
       });
       if (updated.count !== 1) throw new LookupItemChanged();
@@ -538,7 +550,7 @@ export async function claimEncyclopediaLookup(
   };
   const capture = await prisma.capture.findFirst({
     where: claimable,
-    select: { items: { where: { matchStatus: "unknown" }, select: { rawToken: true } } },
+    select: { items: { where: awaitingLookup, select: { rawToken: true } } },
   });
   if (!capture) return null;
   const deadline = new Date(now.getTime() + reclaimMs(await tokensAwaitingModel(capture.items)));
@@ -570,21 +582,56 @@ async function openCitation(
   return { url: first.redirectTo, text: second.text };
 }
 
-// Does not write. `idle` means the capture is parsed and has no unknown items.
+// A preview is matched and still has no alias and no evidence. It stays eligible
+// for a later claims retry. A catalog match has an alias, so it does not.
+const awaitingLookup = {
+  OR: [
+    { matchStatus: "unknown" as const },
+    {
+      matchStatus: "matched" as const,
+      ingredient: { is: { aliases: { none: {} }, evidence: { none: {} } } },
+    },
+  ],
+};
+
+function itemStillNeedsLookup(item: {
+  matchStatus: string;
+  ingredient: { aliases: unknown[]; evidence: unknown[] } | null;
+}): boolean {
+  if (item.matchStatus === "unknown") return true;
+  return item.matchStatus === "matched"
+    && item.ingredient !== null
+    && item.ingredient.aliases.length === 0
+    && item.ingredient.evidence.length === 0;
+}
+
+// Does not write. `idle` means the capture is parsed and nothing still needs a lookup.
 export async function readEncyclopediaLookupTarget(
   captureId: string,
   userId: string,
 ): Promise<"idle" | "ready"> {
   const capture = await prisma.capture.findUnique({
     where: { id_userId: { id: captureId, userId } },
-    select: { status: true, items: { select: { matchStatus: true } } },
+    select: {
+      status: true,
+      items: {
+        select: {
+          matchStatus: true,
+          ingredient: {
+            select: {
+              aliases: { select: { ingredientId: true }, take: 1 },
+              evidence: { select: { id: true }, take: 1 },
+            },
+          },
+        },
+      },
+    },
   });
   if (!capture) throw new LookupError("CAPTURE_NOT_FOUND", 404, "capture not found");
   if (capture.status !== "parsed") {
     throw new LookupError("CAPTURE_NOT_PARSED", 409, "capture has not been parsed");
   }
-  const unknown = capture.items.some((item) => item.matchStatus === "unknown");
-  return unknown ? "ready" : "idle";
+  return capture.items.some(itemStillNeedsLookup) ? "ready" : "idle";
 }
 
 type ClaimTarget = UnknownItem & PreviewLink;
@@ -600,7 +647,7 @@ async function performEncyclopediaLookup(
     where: { id_userId: { id: captureId, userId } },
     select: {
       items: {
-        where: { matchStatus: "unknown" },
+        where: awaitingLookup,
         orderBy: { sortOrder: "asc" },
         select: { sortOrder: true, rawToken: true, ingredientId: true },
       },
