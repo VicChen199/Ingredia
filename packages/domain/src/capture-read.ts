@@ -29,6 +29,7 @@ const captureReadSelect = {
   status: true,
   lookupStatus: true,
   lookupStartedAt: true,
+  lookupDeadlineAt: true,
   blobName: true,
   rawText: true,
   createdAt: true,
@@ -106,6 +107,7 @@ function toCaptureView(row: CaptureReadRow, enabledFlags: Set<string>) {
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     lookupStartedAt: row.lookupStartedAt === null ? null : row.lookupStartedAt.toISOString(),
+    lookupDeadlineAt: row.lookupDeadlineAt === null ? null : row.lookupDeadlineAt.toISOString(),
     items: row.items.map(({ ingredient, ...item }) => ({
       ...item,
       ingredient: ingredient === null ? null : {

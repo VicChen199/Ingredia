@@ -3,22 +3,30 @@
 // docs/specs/capture/encyclopedia-lookup.md.
 import { log } from "@project/log";
 
-const MODEL_TIMEOUT_MS = 45_000;
 const MODEL_RETRY_WAIT_MS = 10_000;
 const CITATION_TIMEOUT_MS = 10_000;
 const CITATION_MAX_BYTES = 1_000_000;
 
-const SYSTEM_PROMPT = `You describe ingredient-label tokens that are missing from an encyclopedia.
-Reply with one JSON object and no other text. Fill every field for the tokens you were given. Do not copy this example's token or URLs:
-{"ingredients":[{"token":"niacinamide","displayName":"Niacinamide","originSummary":"synthetic","manufacturerUse":"skin conditioning","profileSummary":"A form of vitamin B3 used in leave-on skin products.","evidence":{"claimType":"function","summary":"Used as a cosmetic skin-conditioning agent.","publisher":"U.S. Food and Drug Administration","url":"https://example.test/niacinamide"},"regulatory":{"jurisdiction":"US","statusText":"Permitted as a cosmetic ingredient.","authority":"U.S. Food and Drug Administration","url":"https://example.test/niacinamide-status"},"flags":[]}]}
+const PROFILE_PROMPT = `You describe ingredient-label tokens that are missing from an encyclopedia.
+Reply with one JSON object and no other text. Do not copy this example's token:
+{"ingredients":[{"token":"niacinamide","displayName":"Niacinamide","originSummary":"synthetic","manufacturerUse":"skin conditioning","profileSummary":"A form of vitamin B3 used in leave-on skin products.","flags":[]}]}
 Rules:
 - Include only tokens from the user message. Copy each token exactly. Never add a token.
 - originSummary is exactly one of plant, synthetic, animal, mineral, mixed.
+- profileSummary is one sentence. manufacturerUse is a short phrase.
+- Do not include citations, evidence, regulatory status, or URLs.
+- The user message includes catalog. flags is an array of code strings copied from that catalog, or an empty array when none apply. Never invent a code. When a code contains a colon, also include the parent code (the part before the first colon) if that parent is in the catalog. An ingredient is still valid when flags is empty or omitted.`;
+
+const CLAIMS_PROMPT = `You cite sources for ingredient-label tokens that already have a display name.
+Reply with one JSON object and no other text. Do not copy this example's token or URLs:
+{"ingredients":[{"token":"niacinamide","evidence":{"claimType":"function","summary":"Used as a cosmetic skin-conditioning agent.","publisher":"U.S. Food and Drug Administration","url":"https://example.test/niacinamide"},"regulatory":{"jurisdiction":"US","statusText":"Permitted as a cosmetic ingredient.","authority":"U.S. Food and Drug Administration","url":"https://example.test/niacinamide-status"}}]}
+Rules:
+- Include only tokens from the user message. Copy each token exactly. Never add a token.
 - evidence.claimType is exactly one of safety, function, controversy.
 - evidence.url and regulatory.url are http or https pages about that token. The lookup downloads each URL once, with no browser. Do not cite a page that shows a CAPTCHA, a browser check, or a login wall, because that download will not contain the ingredient. Do not write a passage from the page.
 - regulatory is an object with jurisdiction, statusText, authority, and url, or null when you have no jurisdiction status.
 - jurisdiction is a short uppercase code such as US or EU.
-- The user message includes catalog. flags is an array of code strings copied from that catalog, or an empty array when none apply. Never invent a code. When a code contains a colon, also include the parent code (the part before the first colon) if that parent is in the catalog. An ingredient is still valid when flags is empty or omitted.`;
+- Do not change the display name or the preference flags.`;
 
 function unwrapJson(content: string): string {
   const trimmed = content.trim().replace(/^\uFEFF/, "");
@@ -65,7 +73,12 @@ function lookupModelSettings(): { baseUrl: string; apiKey: string | undefined; m
   };
 }
 
-async function postCompletion(baseUrl: string, body: string, apiKey: string | undefined): Promise<Response> {
+async function postCompletion(
+  baseUrl: string,
+  body: string,
+  apiKey: string | undefined,
+  timeoutMs: number,
+): Promise<Response> {
   return fetchWithTimeout(
     `${baseUrl}/chat/completions`,
     {
@@ -76,17 +89,19 @@ async function postCompletion(baseUrl: string, body: string, apiKey: string | un
       },
       body,
     },
-    MODEL_TIMEOUT_MS,
+    timeoutMs,
   );
 }
 
-export async function completeEncyclopediaLookup(
-  tokens: string[],
-  catalog: { code: string; label: string }[],
+async function completeChat(
+  phase: "profile" | "claims",
+  userMessage: unknown,
+  systemPrompt: string,
+  timeoutMs: number,
 ): Promise<unknown[] | null> {
   const settings = lookupModelSettings();
   if (!settings) {
-    log.info({ tokens: tokens.length }, "lookup: model skipped, no model URL is set");
+    log.info({ phase }, "lookup: model skipped, no model URL is set");
     return null;
   }
 
@@ -94,50 +109,64 @@ export async function completeEncyclopediaLookup(
   const body = JSON.stringify({
     model,
     messages: [
-      { role: "system", content: SYSTEM_PROMPT },
-      {
-        role: "user",
-        content: JSON.stringify({
-          tokens,
-          catalog: catalog.map(({ code, label }) => ({ code, label })),
-        }),
-      },
+      { role: "system", content: systemPrompt },
+      { role: "user", content: JSON.stringify(userMessage) },
     ],
   });
 
   try {
-    log.info({ tokens, timeoutMs: MODEL_TIMEOUT_MS }, "lookup: waiting on model");
-    let response = await postCompletion(baseUrl, body, apiKey);
+    log.info({ phase, timeoutMs }, "lookup: waiting on model");
+    let response = await postCompletion(baseUrl, body, apiKey, timeoutMs);
     if (response.status === 429) {
-      log.warn({ waitMs: MODEL_RETRY_WAIT_MS }, "lookup: model rate limited, waiting to retry");
+      log.warn({ phase, waitMs: MODEL_RETRY_WAIT_MS }, "lookup: model rate limited, waiting to retry");
       await new Promise((resolve) => setTimeout(resolve, MODEL_RETRY_WAIT_MS));
-      log.info({ tokens, timeoutMs: MODEL_TIMEOUT_MS }, "lookup: waiting on model retry");
-      response = await postCompletion(baseUrl, body, apiKey);
+      log.info({ phase, timeoutMs }, "lookup: waiting on model retry");
+      response = await postCompletion(baseUrl, body, apiKey, timeoutMs);
     }
     if (!response.ok) {
-      log.warn({ status: response.status }, "lookup: model call skipped");
+      log.warn({ phase, status: response.status }, "lookup: model call skipped");
       return null;
     }
     const json = await response.json();
     const content: unknown = json?.choices?.[0]?.message?.content;
     if (typeof content !== "string" || !content.trim()) {
-      log.warn("lookup: model reply was empty");
+      log.warn({ phase }, "lookup: model reply was empty");
       return null;
     }
     const ingredients = ingredientsFromContent(content);
     if (!ingredients) {
-      log.warn("lookup: model reply was not an ingredients list");
+      log.warn({ phase }, "lookup: model reply was not an ingredients list");
       return null;
     }
     log.info(
-      { asked: tokens.length, modelReturned: ingredients.length },
-      `lookup: model returned ${ingredients.length} ${ingredients.length === 1 ? "proposal" : "proposals"} for ${tokens.length} ${tokens.length === 1 ? "token" : "tokens"}`,
+      { phase, modelReturned: ingredients.length },
+      `lookup: ${phase} model returned ${ingredients.length} ${ingredients.length === 1 ? "proposal" : "proposals"}`,
     );
     return ingredients;
   } catch (error) {
-    log.warn({ err: error }, "lookup: model call failed");
+    log.warn({ err: error, phase }, "lookup: model call failed");
     return null;
   }
+}
+
+export async function completeEncyclopediaProfile(
+  tokens: string[],
+  catalog: { code: string; label: string }[],
+  timeoutMs: number,
+): Promise<unknown[] | null> {
+  return completeChat(
+    "profile",
+    { tokens, catalog: catalog.map(({ code, label }) => ({ code, label })) },
+    PROFILE_PROMPT,
+    timeoutMs,
+  );
+}
+
+export async function completeEncyclopediaClaims(
+  tokens: { token: string; displayName: string }[],
+  timeoutMs: number,
+): Promise<unknown[] | null> {
+  return completeChat("claims", { tokens }, CLAIMS_PROMPT, timeoutMs);
 }
 
 async function readLimitedText(response: Response): Promise<string | null> {

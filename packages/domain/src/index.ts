@@ -34,13 +34,17 @@ export {
   type ProcessedItem,
 } from "./process";
 export {
+  LOOKUP_RECLAIM_CAP_MS,
   LookupError,
+  abortMs,
   citationUrlAllowed,
   claimEncyclopediaLookup,
   readEncyclopediaLookupTarget,
+  reclaimMs,
   runEncyclopediaLookup,
   type CitationPageDownloader,
-  type EncyclopediaLookupModel,
+  type EncyclopediaClaimsModel,
+  type EncyclopediaProfileModel,
 } from "./encyclopedia-lookup";
 
 export const preferenceFlagParamsSchema = z.object({

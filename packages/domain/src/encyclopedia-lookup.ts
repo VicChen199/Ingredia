@@ -5,7 +5,28 @@ import { prisma } from "@project/db";
 import { log } from "@project/log";
 import { normalize } from "./process";
 
-const LOOKUP_STALE_MS = 90_000;
+export const MODEL_FLOOR_MS = 45_000;
+export const MODEL_PER_TOKEN_MS = 5_000;
+export const MODEL_ABORT_CAP_MS = 90_000;
+export const MODEL_RETRY_WAIT_MS = 10_000;
+export const CITATION_SLACK_MS = 20_000;
+
+// Abort for one model call. One token keeps today's 45 seconds. Each further
+// token adds 5 seconds, and the abort stops growing at 10 tokens.
+export function abortMs(tokenCount: number): number {
+  const extra = Math.max(tokenCount - 1, 0);
+  return Math.min(MODEL_ABORT_CAP_MS, MODEL_FLOOR_MS + MODEL_PER_TOKEN_MS * extra);
+}
+
+// Window reserved at claim time: two calls, each with one 429 retry, then
+// citation downloads. Zero tokens means alias linking only.
+export function reclaimMs(tokenCount: number): number {
+  if (tokenCount <= 0) return 15_000;
+  const abort = abortMs(tokenCount);
+  return 2 * (abort + MODEL_RETRY_WAIT_MS + abort) + CITATION_SLACK_MS;
+}
+
+export const LOOKUP_RECLAIM_CAP_MS = reclaimMs(10);
 
 const ORIGINS = ["plant", "synthetic", "animal", "mineral", "mixed"] as const;
 const CLAIMS = ["safety", "function", "controversy"] as const;
@@ -27,9 +48,14 @@ const STRONG_PUBLISHERS = new Set([
   "jecfa",
 ]);
 
-export type EncyclopediaLookupModel = (
+export type EncyclopediaProfileModel = (
   tokens: string[],
   catalog: { code: string; label: string }[],
+  timeoutMs: number,
+) => Promise<unknown[] | null>;
+export type EncyclopediaClaimsModel = (
+  tokens: { token: string; displayName: string }[],
+  timeoutMs: number,
 ) => Promise<unknown[] | null>;
 export type CitationPageDownload = { text: string } | { redirectTo: string };
 export type CitationPageDownloader = (url: string) => Promise<CitationPageDownload | null>;
@@ -52,7 +78,9 @@ class LookupItemChanged extends Error {
   }
 }
 
-type UnknownItem = { sortOrder: number; rawToken: string };
+type UnknownItem = { sortOrder: number; rawToken: string; ingredientId: string | null };
+
+type PreviewLink = { ingredientId: string; displayName: string };
 
 type EvidenceProposal = {
   claimType: ClaimType;
@@ -75,20 +103,19 @@ type CatalogFlag = {
   categoryScope: string | null;
 };
 
-type ShapedProposal = {
+type ShapedProfile = {
   token: string;
   displayName: string;
   originSummary: OriginSummary;
   manufacturerUse: string;
   profileSummary: string;
-  evidence: EvidenceProposal;
-  regulatory: RegulatoryProposal | null;
   flags: unknown;
 };
 
-type KeptProposal = ShapedProposal & {
-  evidence: EvidenceProposal & { quote: string };
-  regulatory: (RegulatoryProposal & { quote: string }) | null;
+type ShapedClaims = {
+  token: string;
+  evidence: EvidenceProposal;
+  regulatory: RegulatoryProposal | null;
 };
 
 function nonEmpty(value: unknown): string | null {
@@ -273,15 +300,14 @@ function shapeRegulatory(value: unknown): RegulatoryProposal | null {
   return { jurisdiction, statusText, authority, url };
 }
 
-function shapeProposal(value: unknown): ShapedProposal | null {
+function shapeProfile(value: unknown): ShapedProfile | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
   const token = nonEmpty(row.token);
   const displayName = nonEmpty(row.displayName);
   const manufacturerUse = nonEmpty(row.manufacturerUse);
   const profileSummary = nonEmpty(row.profileSummary);
-  const evidence = shapeEvidence(row.evidence);
-  if (!token || !displayName || !isOrigin(row.originSummary) || !manufacturerUse || !profileSummary || !evidence) {
+  if (!token || !displayName || !isOrigin(row.originSummary) || !manufacturerUse || !profileSummary) {
     return null;
   }
   return {
@@ -290,10 +316,17 @@ function shapeProposal(value: unknown): ShapedProposal | null {
     originSummary: row.originSummary,
     manufacturerUse,
     profileSummary,
-    evidence,
-    regulatory: shapeRegulatory(row.regulatory),
     flags: row.flags,
   };
+}
+
+function shapeClaims(value: unknown): ShapedClaims | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as Record<string, unknown>;
+  const token = nonEmpty(row.token);
+  const evidence = shapeEvidence(row.evidence);
+  if (!token || !evidence) return null;
+  return { token, evidence, regulatory: shapeRegulatory(row.regulatory) };
 }
 
 // A flag never drops the ingredient. Unknown codes are ignored, and a kept
@@ -332,58 +365,63 @@ async function aliasIds(normalized: string[]): Promise<Map<string, Set<string>>>
   return map;
 }
 
-async function writeKeptToken(
+// A slug with an alias is a published encyclopedia row. A slug with none is a
+// preview this capture can share. Returns null when the item cannot be linked.
+async function linkOpenSlug(
   captureId: string,
   item: UnknownItem,
-  proposal: KeptProposal,
+  slug: string,
+): Promise<PreviewLink | "published" | null> {
+  const existing = await prisma.ingredient.findUnique({
+    where: { slug },
+    select: {
+      id: true,
+      displayName: true,
+      aliases: { select: { ingredientId: true }, take: 1 },
+    },
+  });
+  if (!existing) return null;
+  if (existing.aliases.length > 0) return "published";
+  const updated = await prisma.captureItem.updateMany({
+    where: { captureId, sortOrder: item.sortOrder, matchStatus: "unknown", ingredientId: null },
+    data: { ingredientId: existing.id },
+  });
+  if (updated.count === 1) return { ingredientId: existing.id, displayName: existing.displayName };
+  const current = await prisma.captureItem.findUnique({
+    where: { captureId_sortOrder: { captureId, sortOrder: item.sortOrder } },
+    select: { ingredientId: true, matchStatus: true },
+  });
+  if (current?.matchStatus === "unknown" && current.ingredientId === existing.id) {
+    return { ingredientId: existing.id, displayName: existing.displayName };
+  }
+  return null;
+}
+
+async function writePreview(
+  captureId: string,
+  item: UnknownItem,
+  profile: ShapedProfile,
   flags: CatalogFlag[],
-  now: Date,
-): Promise<boolean> {
-  const slug = slugFromDisplayName(proposal.displayName);
-  const normalized = normalize(item.rawToken);
-  if (!slug || !normalized) return false;
+): Promise<PreviewLink | null> {
+  const slug = slugFromDisplayName(profile.displayName);
+  if (!slug || !normalize(item.rawToken)) return null;
+  const open = await linkOpenSlug(captureId, item, slug);
+  if (open === "published") return null;
+  if (open) return open;
 
   try {
-    await prisma.$transaction(async (tx) => {
+    return await prisma.$transaction(async (tx) => {
       const ingredient = await tx.ingredient.create({
         data: {
           slug,
-          displayName: proposal.displayName,
-          aliases: {
-            create: { name: item.rawToken, nameType: "common", normalized },
-          },
+          displayName: profile.displayName,
           profile: {
             create: {
-              originSummary: proposal.originSummary,
-              manufacturerUse: proposal.manufacturerUse,
-              summary: proposal.profileSummary,
+              originSummary: profile.originSummary,
+              manufacturerUse: profile.manufacturerUse,
+              summary: profile.profileSummary,
             },
           },
-          evidence: {
-            create: {
-              claimType: proposal.evidence.claimType,
-              summary: proposal.evidence.summary,
-              sourceQuote: proposal.evidence.quote,
-              sourceUrl: proposal.evidence.url,
-              publisher: proposal.evidence.publisher,
-              strength: strengthFor(proposal.evidence.publisher),
-              publishedOn: null,
-            },
-          },
-          ...(proposal.regulatory
-            ? {
-                regulatoryStatuses: {
-                  create: {
-                    jurisdiction: proposal.regulatory.jurisdiction,
-                    statusText: proposal.regulatory.statusText,
-                    authority: proposal.regulatory.authority,
-                    sourceUrl: proposal.regulatory.url,
-                    sourceQuote: proposal.regulatory.quote,
-                    asOfDate: utcCalendarDate(now),
-                  },
-                },
-              }
-            : {}),
           ...(flags.length > 0
             ? {
                 flags: {
@@ -397,8 +435,63 @@ async function writeKeptToken(
         },
       });
       const updated = await tx.captureItem.updateMany({
+        where: { captureId, sortOrder: item.sortOrder, matchStatus: "unknown", ingredientId: null },
+        data: { ingredientId: ingredient.id },
+      });
+      if (updated.count !== 1) throw new LookupItemChanged();
+      return { ingredientId: ingredient.id, displayName: profile.displayName };
+    });
+  } catch (error) {
+    if (error instanceof LookupItemChanged) return null;
+    if (!isUniqueViolation(error)) throw error;
+    const again = await linkOpenSlug(captureId, item, slug);
+    return again && again !== "published" ? again : null;
+  }
+}
+
+async function promotePreview(
+  captureId: string,
+  item: UnknownItem,
+  ingredientId: string,
+  evidence: EvidenceProposal & { quote: string },
+  regulatory: (RegulatoryProposal & { quote: string }) | null,
+  now: Date,
+): Promise<boolean> {
+  const normalized = normalize(item.rawToken);
+  if (!normalized) return false;
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.ingredientAlias.create({
+        data: { ingredientId, name: item.rawToken, nameType: "common", normalized },
+      });
+      await tx.evidence.create({
+        data: {
+          ingredientId,
+          claimType: evidence.claimType,
+          summary: evidence.summary,
+          sourceQuote: evidence.quote,
+          sourceUrl: evidence.url,
+          publisher: evidence.publisher,
+          strength: strengthFor(evidence.publisher),
+          publishedOn: null,
+        },
+      });
+      if (regulatory) {
+        await tx.regulatoryStatus.create({
+          data: {
+            ingredientId,
+            jurisdiction: regulatory.jurisdiction,
+            statusText: regulatory.statusText,
+            authority: regulatory.authority,
+            sourceUrl: regulatory.url,
+            sourceQuote: regulatory.quote,
+            asOfDate: utcCalendarDate(now),
+          },
+        });
+      }
+      const updated = await tx.captureItem.updateMany({
         where: { captureId, sortOrder: item.sortOrder, matchStatus: "unknown" },
-        data: { matchStatus: "matched", ingredientId: ingredient.id },
+        data: { matchStatus: "matched" },
       });
       if (updated.count !== 1) throw new LookupItemChanged();
     });
@@ -409,27 +502,51 @@ async function writeKeptToken(
   }
 }
 
-// Parsed, owned by the caller, and either not running or stale. A lost race
-// returns false. Idle captures are not claimed here.
+async function tokensAwaitingModel(items: { rawToken: string }[]): Promise<number> {
+  const byAlias = await aliasIds(items.map((item) => normalize(item.rawToken)));
+  let count = 0;
+  for (const item of items) {
+    const ids = byAlias.get(normalize(item.rawToken));
+    if (!ids || ids.size === 0) count += 1;
+  }
+  return count;
+}
+
+// Parsed, owned by the caller, and either not running or past its deadline.
+// A lost race returns null. The deadline is stored on the claim.
 export async function claimEncyclopediaLookup(
   captureId: string,
   userId: string,
   now = new Date(),
-): Promise<boolean> {
-  const staleAt = new Date(now.getTime() - LOOKUP_STALE_MS);
-  const claimed = await prisma.capture.updateMany({
-    where: {
-      id: captureId,
-      userId,
-      status: "parsed",
-      OR: [
-        { lookupStatus: { not: "running" } },
-        { lookupStartedAt: { lte: staleAt } },
-      ],
-    },
-    data: { lookupStatus: "running", lookupStartedAt: now },
+): Promise<Date | null> {
+  const capAgo = new Date(now.getTime() - LOOKUP_RECLAIM_CAP_MS);
+  const claimable = {
+    id: captureId,
+    userId,
+    status: "parsed" as const,
+    OR: [
+      { lookupStatus: { not: "running" as const } },
+      { lookupDeadlineAt: { lte: now } },
+      {
+        lookupDeadlineAt: null,
+        OR: [
+          { lookupStartedAt: null },
+          { lookupStartedAt: { lte: capAgo } },
+        ],
+      },
+    ],
+  };
+  const capture = await prisma.capture.findFirst({
+    where: claimable,
+    select: { items: { where: { matchStatus: "unknown" }, select: { rawToken: true } } },
   });
-  return claimed.count > 0;
+  if (!capture) return null;
+  const deadline = new Date(now.getTime() + reclaimMs(await tokensAwaitingModel(capture.items)));
+  const claimed = await prisma.capture.updateMany({
+    where: claimable,
+    data: { lookupStatus: "running", lookupStartedAt: now, lookupDeadlineAt: deadline },
+  });
+  return claimed.count > 0 ? deadline : null;
 }
 
 // One redirect. The Location URL is checked here, before the second download.
@@ -470,10 +587,13 @@ export async function readEncyclopediaLookupTarget(
   return unknown ? "ready" : "idle";
 }
 
+type ClaimTarget = UnknownItem & PreviewLink;
+
 async function performEncyclopediaLookup(
   captureId: string,
   userId: string,
-  complete: EncyclopediaLookupModel,
+  profileModel: EncyclopediaProfileModel,
+  claimsModel: EncyclopediaClaimsModel,
   download: CitationPageDownloader,
 ): Promise<void> {
   const capture = await prisma.capture.findUnique({
@@ -482,7 +602,7 @@ async function performEncyclopediaLookup(
       items: {
         where: { matchStatus: "unknown" },
         orderBy: { sortOrder: "asc" },
-        select: { sortOrder: true, rawToken: true },
+        select: { sortOrder: true, rawToken: true, ingredientId: true },
       },
     },
   });
@@ -495,15 +615,15 @@ async function performEncyclopediaLookup(
     unknown: capture.items.length,
     linkedByAlias: 0,
     ambiguous: 0,
-    sentToModel: 0,
-    modelReturned: 0,
-    modelMatched: 0,
-    stored: 0,
+    profileSent: 0,
+    previews: 0,
+    claimsSent: 0,
+    promoted: 0,
   };
   const finish = (reason: string) => {
     log.info(
       { captureId, ...counts, reason },
-      `lookup: finished — model returned information for ${counts.modelMatched} of ${counts.sentToModel} sent, stored ${counts.stored} new ingredients, linked ${counts.linkedByAlias} existing aliases`,
+      `lookup: finished — profile sent ${counts.profileSent}, previews ${counts.previews}, claims sent ${counts.claimsSent}, promoted ${counts.promoted}, linked ${counts.linkedByAlias} existing aliases`,
     );
   };
 
@@ -528,7 +648,6 @@ async function performEncyclopediaLookup(
     remaining.push(item);
   }
 
-  counts.sentToModel = remaining.length;
   if (remaining.length === 0) {
     finish("no unknown tokens left for the model");
     return;
@@ -538,129 +657,173 @@ async function performEncyclopediaLookup(
     return;
   }
 
+  const linkedIds = remaining.flatMap((item) => item.ingredientId ? [item.ingredientId] : []);
+  const linked = linkedIds.length === 0 ? [] : await prisma.ingredient.findMany({
+    where: { id: { in: linkedIds } },
+    select: {
+      id: true,
+      displayName: true,
+      aliases: { select: { ingredientId: true }, take: 1 },
+      evidence: { select: { id: true }, take: 1 },
+    },
+  });
+  const linkedById = new Map(linked.map((row) => [row.id, row]));
+  const profileItems: UnknownItem[] = [];
+  const claimTargets: ClaimTarget[] = [];
+  for (const item of remaining) {
+    const row = item.ingredientId ? linkedById.get(item.ingredientId) : undefined;
+    if (row && row.aliases.length === 0 && row.evidence.length === 0) {
+      claimTargets.push({ ...item, ingredientId: row.id, displayName: row.displayName });
+      continue;
+    }
+    if (!row) profileItems.push(item);
+  }
+
   const catalog = await prisma.preferenceFlag.findMany({
     orderBy: { code: "asc" },
     select: { id: true, code: true, label: true, categoryScope: true },
   });
-  const tokens = remaining.map((item) => item.rawToken);
-  log.info({ captureId, tokens }, "lookup: sending tokens to the model");
-  const received = await complete(
-    tokens,
-    catalog.map(({ code, label }) => ({ code, label })),
-  );
-  if (!Array.isArray(received)) {
-    finish("model returned nothing");
+
+  if (profileItems.length > 0) {
+    counts.profileSent = profileItems.length;
+    const tokens = profileItems.map((item) => item.rawToken);
+    log.info({ captureId, tokens }, "lookup: sending tokens to the profile model");
+    const received = await profileModel(
+      tokens,
+      catalog.map(({ code, label }) => ({ code, label })),
+      abortMs(profileItems.length),
+    );
+    const used = new Set<number>();
+    if (Array.isArray(received)) {
+      for (const element of received) {
+        const profile = shapeProfile(element);
+        if (!profile) {
+          log.info({ captureId }, "lookup: dropped a profile because its shape was incomplete");
+          continue;
+        }
+        const item = profileItems.find((candidate) =>
+          !used.has(candidate.sortOrder) && normalize(candidate.rawToken) === normalize(profile.token),
+        );
+        if (!item) {
+          log.info({ captureId, token: profile.token }, "lookup: dropped a profile because the token was not one we sent");
+          continue;
+        }
+        used.add(item.sortOrder);
+        const written = await writePreview(captureId, item, profile, keptCatalogFlags(profile.flags, catalog));
+        if (!written) {
+          log.info({ captureId, token: item.rawToken }, "lookup: profile was not stored");
+          continue;
+        }
+        counts.previews += 1;
+        claimTargets.push({ ...item, ingredientId: written.ingredientId, displayName: written.displayName });
+        log.info({ captureId, token: item.rawToken }, "lookup: stored preview");
+      }
+    }
+  }
+
+  if (claimTargets.length === 0) {
+    finish("no previews to cite");
     return;
   }
-  counts.modelReturned = received.length;
 
-  const used = new Set<number>();
-  const shaped: { item: UnknownItem; proposal: ShapedProposal }[] = [];
-  for (const element of received) {
-    const proposal = shapeProposal(element);
-    if (!proposal) {
-      log.info({ captureId }, "lookup: dropped a model proposal because its shape was incomplete");
+  counts.claimsSent = claimTargets.length;
+  log.info(
+    { captureId, tokens: claimTargets.map((item) => item.rawToken) },
+    "lookup: sending previews to the claims model",
+  );
+  const receivedClaims = await claimsModel(
+    claimTargets.map((item) => ({ token: item.rawToken, displayName: item.displayName })),
+    abortMs(claimTargets.length),
+  );
+  if (!Array.isArray(receivedClaims)) {
+    finish("claims model returned nothing; previews stay");
+    return;
+  }
+
+  const usedClaims = new Set<number>();
+  const cited: { item: ClaimTarget; claims: ShapedClaims }[] = [];
+  for (const element of receivedClaims) {
+    const claims = shapeClaims(element);
+    if (!claims) {
+      log.info({ captureId }, "lookup: dropped a citation because its shape was incomplete");
       continue;
     }
-    if (!citationUrlAllowed(proposal.evidence.url)) {
+    if (!citationUrlAllowed(claims.evidence.url)) {
       log.info(
-        { captureId, token: proposal.token, url: proposal.evidence.url },
-        "lookup: dropped a model proposal because the evidence url was refused",
+        { captureId, token: claims.token, url: claims.evidence.url },
+        "lookup: evidence url refused; the preview stays",
       );
       continue;
     }
-    const item = remaining.find((candidate) =>
-      !used.has(candidate.sortOrder) && normalize(candidate.rawToken) === normalize(proposal.token),
+    const item = claimTargets.find((candidate) =>
+      !usedClaims.has(candidate.sortOrder) && normalize(candidate.rawToken) === normalize(claims.token),
     );
     if (!item) {
-      log.info(
-        { captureId, token: proposal.token },
-        "lookup: dropped a model proposal because the token was not one we sent",
-      );
+      log.info({ captureId, token: claims.token }, "lookup: dropped a citation because the token was not a preview");
       continue;
     }
-    let regulatory = proposal.regulatory;
+    let regulatory = claims.regulatory;
     if (regulatory && !citationUrlAllowed(regulatory.url)) {
       log.info(
         { captureId, token: item.rawToken, url: regulatory.url },
-        "lookup: regulatory url refused; the ingredient can still be stored from the evidence page",
+        "lookup: regulatory url refused; the ingredient can still be promoted from the evidence page",
       );
       regulatory = null;
     }
-    used.add(item.sortOrder);
-    shaped.push({ item, proposal: { ...proposal, regulatory } });
-  }
-  counts.modelMatched = shaped.length;
-  log.info(
-    { captureId, asked: tokens.length, modelReturned: received.length, modelMatched: shaped.length },
-    `lookup: model replied with ${received.length} ${received.length === 1 ? "proposal" : "proposals"}, ${shaped.length} of ${tokens.length} tokens are usable`,
-  );
-
-  for (const item of remaining) {
-    if (!used.has(item.sortOrder)) {
-      log.info({ captureId, token: item.rawToken }, "lookup: model returned no usable information for this token");
-    }
+    usedClaims.add(item.sortOrder);
+    cited.push({ item, claims: { ...claims, regulatory } });
   }
 
   const urls = new Set<string>();
-  for (const { proposal } of shaped) {
-    urls.add(proposal.evidence.url);
-    if (proposal.regulatory && proposal.regulatory.url !== proposal.evidence.url) {
-      urls.add(proposal.regulatory.url);
-    }
+  for (const { claims } of cited) {
+    urls.add(claims.evidence.url);
+    if (claims.regulatory && claims.regulatory.url !== claims.evidence.url) urls.add(claims.regulatory.url);
   }
   const pages = new Map<string, { url: string; text: string } | null>();
-  if (urls.size > 0) {
-    log.info({ captureId, urls: [...urls] }, "lookup: opening citation pages");
-  }
+  if (urls.size > 0) log.info({ captureId, urls: [...urls] }, "lookup: opening citation pages");
   await Promise.all([...urls].map(async (url) => {
     pages.set(url, await openCitation(url, download));
   }));
 
   const now = new Date();
-  for (const { item, proposal } of shaped) {
-    const names = [item.rawToken, proposal.displayName];
-    const evidencePage = pages.get(proposal.evidence.url) ?? null;
+  for (const { item, claims } of cited) {
+    const names = [item.rawToken, item.displayName];
+    const evidencePage = pages.get(claims.evidence.url) ?? null;
     const evidenceQuote = quoteFromPage(evidencePage?.text ?? null, names);
     if (!evidencePage || !evidenceQuote || !quoteOnPage(evidencePage.text, evidenceQuote)) {
       log.info(
-        { captureId, token: item.rawToken, url: proposal.evidence.url },
+        { captureId, token: item.rawToken, url: claims.evidence.url },
         evidencePage
-          ? "lookup: evidence page did not name the ingredient"
-          : "lookup: evidence page was not usable",
+          ? "lookup: evidence page did not name the ingredient; the preview stays"
+          : "lookup: evidence page was not usable; the preview stays",
       );
       continue;
     }
-    let regulatory: KeptProposal["regulatory"] = null;
-    if (proposal.regulatory) {
-      const regulatoryPage = pages.get(proposal.regulatory.url) ?? null;
+    let regulatory: (RegulatoryProposal & { quote: string }) | null = null;
+    if (claims.regulatory) {
+      const regulatoryPage = pages.get(claims.regulatory.url) ?? null;
       const regulatoryQuote = quoteFromPage(regulatoryPage?.text ?? null, names);
       if (!regulatoryPage || !regulatoryQuote || !quoteOnPage(regulatoryPage.text, regulatoryQuote)) {
         log.info(
-          { captureId, token: item.rawToken, url: proposal.regulatory.url },
-          "lookup: regulatory page did not name the ingredient; storing the ingredient without it",
+          { captureId, token: item.rawToken, url: claims.regulatory.url },
+          "lookup: regulatory page did not name the ingredient; promoting without it",
         );
       } else {
-        regulatory = { ...proposal.regulatory, url: regulatoryPage.url, quote: regulatoryQuote };
+        regulatory = { ...claims.regulatory, url: regulatoryPage.url, quote: regulatoryQuote };
       }
     }
-    const stored = await writeKeptToken(
+    const promoted = await promotePreview(
       captureId,
       item,
-      {
-        ...proposal,
-        evidence: { ...proposal.evidence, url: evidencePage.url, quote: evidenceQuote },
-        regulatory,
-      },
-      keptCatalogFlags(proposal.flags, catalog),
+      item.ingredientId,
+      { ...claims.evidence, url: evidencePage.url, quote: evidenceQuote },
+      regulatory,
       now,
     );
-    if (stored) counts.stored += 1;
+    if (promoted) counts.promoted += 1;
     log.info(
-      { captureId, token: item.rawToken, url: proposal.evidence.url, stored },
-      stored
-        ? "lookup: stored ingredient"
-        : "lookup: evidence quote matched but the ingredient was not stored",
+      { captureId, token: item.rawToken, url: claims.evidence.url, promoted },
+      promoted ? "lookup: promoted preview" : "lookup: evidence quote matched but the preview was not promoted",
     );
   }
 
@@ -668,15 +831,16 @@ async function performEncyclopediaLookup(
 }
 
 // On every exit for a capture this user owns, lookupStatus becomes finished.
-// A userId that does not own the capture writes nothing.
+// A userId that does not own the capture writes nothing. Previews are left in place.
 export async function runEncyclopediaLookup(
   captureId: string,
   userId: string,
-  complete: EncyclopediaLookupModel,
+  profileModel: EncyclopediaProfileModel,
+  claimsModel: EncyclopediaClaimsModel,
   download: CitationPageDownloader,
 ): Promise<void> {
   try {
-    await performEncyclopediaLookup(captureId, userId, complete, download);
+    await performEncyclopediaLookup(captureId, userId, profileModel, claimsModel, download);
   } finally {
     await prisma.capture.updateMany({
       where: { id: captureId, userId },
