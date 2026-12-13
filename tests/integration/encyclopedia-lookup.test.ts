@@ -20,7 +20,8 @@ const ENV_KEYS = [
 ] as const;
 
 const services = vi.hoisted(() => ({
-  completeEncyclopediaLookup: vi.fn(),
+  completeEncyclopediaProfile: vi.fn(),
+  completeEncyclopediaClaims: vi.fn(),
   downloadCitationPage: vi.fn(),
   useReal: (): void => {
     throw new Error("real encyclopedia lookup was not loaded");
@@ -32,14 +33,16 @@ vi.mock("../../packages/services/src/index", async () => {
     "../../packages/services/src/encyclopedia-lookup",
   );
   services.useReal = () => {
-    services.completeEncyclopediaLookup.mockImplementation(actual.completeEncyclopediaLookup);
+    services.completeEncyclopediaProfile.mockImplementation(actual.completeEncyclopediaProfile);
+    services.completeEncyclopediaClaims.mockImplementation(actual.completeEncyclopediaClaims);
     services.downloadCitationPage.mockImplementation(actual.downloadCitationPage);
   };
   services.useReal();
   const index = await vi.importActual<Record<string, unknown>>("../../packages/services/src/index");
   return {
     ...index,
-    completeEncyclopediaLookup: services.completeEncyclopediaLookup,
+    completeEncyclopediaProfile: services.completeEncyclopediaProfile,
+    completeEncyclopediaClaims: services.completeEncyclopediaClaims,
     downloadCitationPage: services.downloadCitationPage,
   };
 });
@@ -145,6 +148,7 @@ async function createCapture(options: {
   status?: "uploaded" | "extracted" | "parsed" | "failed";
   lookupStatus?: "idle" | "running" | "finished";
   lookupStartedAt?: Date | null;
+  lookupDeadlineAt?: Date | null;
   items?: ItemSeed[];
 } = {}) {
   const items = options.items ?? [];
@@ -155,6 +159,7 @@ async function createCapture(options: {
       status: options.status ?? "parsed",
       lookupStatus: options.lookupStatus,
       lookupStartedAt: options.lookupStartedAt ?? undefined,
+      lookupDeadlineAt: options.lookupDeadlineAt ?? undefined,
       rawText: items.map((item) => item.rawToken).join(", "),
       items: {
         create: items.map((item, sortOrder) => ({
@@ -193,7 +198,8 @@ async function runLookup(captureId: string, userId = OWNER) {
   await domain.runEncyclopediaLookup(
     captureId,
     userId,
-    realLookup.completeEncyclopediaLookup,
+    realLookup.completeEncyclopediaProfile,
+    realLookup.completeEncyclopediaClaims,
     realLookup.downloadCitationPage,
   );
 }
@@ -212,7 +218,8 @@ describe("POST /api/captures/:id/lookup", () => {
     scheduledAfter.tasks.length = 0;
     signedInUserId = OWNER;
     for (const key of ENV_KEYS) delete process.env[key];
-    services.completeEncyclopediaLookup.mockReset();
+    services.completeEncyclopediaProfile.mockReset();
+    services.completeEncyclopediaClaims.mockReset();
     services.downloadCitationPage.mockReset();
     services.useReal();
     fetchMock.mockReset();
@@ -300,8 +307,9 @@ describe("POST /api/captures/:id/lookup", () => {
     expect(scheduledAfter.tasks).toHaveLength(0);
   });
 
-  it("caps this route at 120 seconds", () => {
-    expect(maxDuration).toBe(120);
+  it("caps this route at the reclaim window for 10 tokens", () => {
+    expect(maxDuration).toBe(400);
+    expect(maxDuration).toBe(domain.reclaimMs(10) / 1000);
   });
 
   it("returns 202 and finishes the capture after the response", async () => {
@@ -319,9 +327,12 @@ describe("POST /api/captures/:id/lookup", () => {
     const response = await lookupRequest(capture.id);
 
     expect(response.status).toBe(202);
-    expect(await response.json()).toEqual({ lookupStatus: "running" });
+    const started = await response.json();
+    expect(started.lookupStatus).toBe("running");
+    expect(started.lookupDeadlineAt).toEqual(expect.any(String));
     const claimed = await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } });
     expect(claimed.lookupStatus).toBe("running");
+    expect(claimed.lookupDeadlineAt?.getTime()).toBe(claimed.lookupStartedAt!.getTime() + domain.reclaimMs(1));
     expect(fetchMock).not.toHaveBeenCalled();
     expect(scheduledAfter.tasks).toHaveLength(1);
 
@@ -382,10 +393,10 @@ describe("POST /api/captures/:id/lookup", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("reclaims a running lookup older than 90 seconds", async () => {
+  it("reclaims a running lookup with no deadline once the cap has passed", async () => {
     const capture = await createCapture({
       lookupStatus: "running",
-      lookupStartedAt: new Date(Date.now() - 90_000 - 5_000),
+      lookupStartedAt: new Date(Date.now() - domain.LOOKUP_RECLAIM_CAP_MS - 5_000),
       items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }],
     });
     stubFetch([proposal("Niacinamide")]);
@@ -393,7 +404,29 @@ describe("POST /api/captures/:id/lookup", () => {
     const response = await lookupRequest(capture.id);
 
     expect(response.status).toBe(202);
-    expect(await response.json()).toEqual({ lookupStatus: "running" });
+    await flushAfter();
+    const detail = await readDetail(capture.id);
+    expect(await detail.json()).toMatchObject({
+      lookupStatus: "finished",
+      items: [expect.objectContaining({ rawToken: "Niacinamide", matchStatus: "matched" })],
+    });
+  });
+
+  it("reclaims a running lookup whose deadline has passed", async () => {
+    const capture = await createCapture({
+      lookupStatus: "running",
+      lookupStartedAt: new Date(),
+      lookupDeadlineAt: new Date(Date.now() - 5_000),
+      items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }],
+    });
+    stubFetch([proposal("Niacinamide")]);
+
+    const response = await lookupRequest(capture.id);
+
+    expect(response.status).toBe(202);
+    const started = await response.json();
+    expect(started.lookupStatus).toBe("running");
+    expect(Date.parse(started.lookupDeadlineAt)).toBeGreaterThan(Date.now());
     await flushAfter();
     const detail = await readDetail(capture.id);
     expect(await detail.json()).toMatchObject({
@@ -413,7 +446,7 @@ describe("POST /api/captures/:id/lookup", () => {
     const response = await lookupRequest(capture.id);
 
     expect(response.status).toBe(202);
-    expect(await response.json()).toEqual({ lookupStatus: "running" });
+    expect((await response.json()).lookupStatus).toBe("running");
     await flushAfter();
     const detail = await readDetail(capture.id);
     const body = await detail.json();
@@ -424,19 +457,22 @@ describe("POST /api/captures/:id/lookup", () => {
   it("returns 202 when the scheduled lookup throws and leaves lookupStatus finished", async () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
     process.env.LLM_BASE_URL = "https://llm.example/v1";
-    services.completeEncyclopediaLookup.mockResolvedValue([proposal("Niacinamide")]);
+    services.completeEncyclopediaProfile.mockResolvedValue([proposal("Niacinamide")]);
+    services.completeEncyclopediaClaims.mockResolvedValue([proposal("Niacinamide")]);
     services.downloadCitationPage.mockRejectedValue(new Error("download failed"));
 
     const response = await lookupRequest(capture.id);
 
     expect(response.status).toBe(202);
-    expect(await response.json()).toEqual({ lookupStatus: "running" });
+    expect((await response.json()).lookupStatus).toBe("running");
     const claimed = await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } });
     expect(claimed.lookupStatus).toBe("running");
     await flushAfter();
     const row = await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } });
     expect(row.lookupStatus).toBe("finished");
-    expect(await db.prisma.ingredient.count()).toBe(0);
+    expect(await db.prisma.ingredient.count()).toBe(1);
+    expect(await db.prisma.ingredientAlias.count()).toBe(0);
+    expect(await db.prisma.evidence.count()).toBe(0);
   });
 });
 
@@ -529,17 +565,23 @@ describe("runEncyclopediaLookup", () => {
     expect(JSON.stringify(view)).not.toContain("sourceQuote");
   });
 
-  it("writes nothing when the page does not name the ingredient", async () => {
+  it("keeps the preview when the page does not name the ingredient", async () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
     stubFetch([proposal("Niacinamide")], "<p>Water is a solvent.</p>");
 
     await runLookup(capture.id);
 
-    expect(await db.prisma.ingredient.count()).toBe(0);
-    expect(await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } })).toMatchObject({
-      matchStatus: "unknown",
-      ingredientId: null,
+    expect(await db.prisma.ingredient.count()).toBe(1);
+    expect(await db.prisma.ingredientAlias.count()).toBe(0);
+    expect(await db.prisma.evidence.count()).toBe(0);
+    const item = await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } });
+    expect(item).toMatchObject({ matchStatus: "unknown" });
+    expect(item.ingredientId).toEqual(expect.any(String));
+    const ingredient = await db.prisma.ingredient.findUniqueOrThrow({
+      where: { id: item.ingredientId! },
+      include: { profile: true },
     });
+    expect(ingredient.profile?.summary).toBe("A form of vitamin B3 used in leave-on skin products.");
     expect(await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } })).toMatchObject({
       lookupStatus: "finished",
     });
@@ -713,7 +755,7 @@ describe("runEncyclopediaLookup", () => {
 
     await runLookup(capture.id);
 
-    expect(modelCalls).toBe(2);
+    expect(modelCalls).toBe(3);
     expect(await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } })).toMatchObject({
       matchStatus: "matched",
     });
@@ -820,8 +862,11 @@ describe("runEncyclopediaLookup", () => {
 
     expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
       "https://llm.example/v1/chat/completions",
+      "https://llm.example/v1/chat/completions",
     ]);
-    expect(await db.prisma.ingredient.count()).toBe(0);
+    expect(await db.prisma.ingredient.count()).toBe(1);
+    expect(await db.prisma.ingredientAlias.count()).toBe(0);
+    expect(await db.prisma.evidence.count()).toBe(0);
     expect(await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } })).toMatchObject({
       matchStatus: "unknown",
     });
@@ -842,7 +887,9 @@ describe("runEncyclopediaLookup", () => {
     await runLookup(capture.id);
 
     expect(pageUrls).toEqual([PAGE]);
-    expect(await db.prisma.ingredient.count()).toBe(0);
+    expect(await db.prisma.ingredient.count()).toBe(1);
+    expect(await db.prisma.ingredientAlias.count()).toBe(0);
+    expect(await db.prisma.evidence.count()).toBe(0);
     expect(await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } })).toMatchObject({
       matchStatus: "unknown",
     });
@@ -887,7 +934,9 @@ describe("runEncyclopediaLookup", () => {
     await runLookup(capture.id);
 
     expect(pageUrls).toEqual([PAGE]);
-    expect(await db.prisma.ingredient.count()).toBe(0);
+    expect(await db.prisma.ingredient.count()).toBe(1);
+    expect(await db.prisma.ingredientAlias.count()).toBe(0);
+    expect(await db.prisma.evidence.count()).toBe(0);
   });
 
   it("does not follow a second citation redirect", async () => {
@@ -910,7 +959,9 @@ describe("runEncyclopediaLookup", () => {
 
     expect(pageUrls).toEqual([PAGE, hop]);
     expect(pageUrls).not.toContain(finalUrl);
-    expect(await db.prisma.ingredient.count()).toBe(0);
+    expect(await db.prisma.ingredient.count()).toBe(1);
+    expect(await db.prisma.ingredientAlias.count()).toBe(0);
+    expect(await db.prisma.evidence.count()).toBe(0);
   });
 
   it("drops a token when the page download times out and does not download again", async () => {
@@ -928,15 +979,22 @@ describe("runEncyclopediaLookup", () => {
     await runLookup(capture.id);
 
     expect(pageUrls).toEqual([PAGE]);
-    expect(await db.prisma.ingredient.count()).toBe(0);
+    expect(await db.prisma.ingredient.count()).toBe(1);
+    expect(await db.prisma.ingredientAlias.count()).toBe(0);
+    expect(await db.prisma.evidence.count()).toBe(0);
     expect(await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } })).toMatchObject({
       lookupStatus: "finished",
     });
   });
 
-  it("leaves the token unknown when the display-name slug already exists", async () => {
+  it("leaves the token unknown when the display-name slug already has an alias", async () => {
     await db.prisma.ingredient.create({
-      data: { id: "lookup-existing", slug: "niacinamide", displayName: "Existing" },
+      data: {
+        id: "lookup-existing",
+        slug: "niacinamide",
+        displayName: "Existing",
+        aliases: { create: { name: "Existing", nameType: "common", normalized: "existing" } },
+      },
     });
     await db.prisma.preferenceFlag.create({
       data: { code: "lookup-gluten", label: "Gluten", categoryScope: "food" },
@@ -951,7 +1009,7 @@ describe("runEncyclopediaLookup", () => {
       ingredientId: null,
     });
     expect(await db.prisma.evidence.count({ where: { ingredientId: "lookup-existing" } })).toBe(0);
-    expect(await db.prisma.ingredientAlias.count({ where: { ingredientId: "lookup-existing" } })).toBe(0);
+    expect(await db.prisma.ingredientAlias.count({ where: { ingredientId: "lookup-existing" } })).toBe(1);
     expect(await db.prisma.ingredientFlag.count({ where: { ingredientId: "lookup-existing" } })).toBe(0);
     expect(await db.prisma.ingredient.count({ where: { slug: "niacinamide" } })).toBe(1);
   });
@@ -1031,10 +1089,12 @@ describe("runEncyclopediaLookup", () => {
     const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
     process.env.LLM_BASE_URL = "https://llm.example/v1";
 
+    const reply = async () => [proposal("Niacinamide")];
     await expect(domain.runEncyclopediaLookup(
       capture.id,
       OWNER,
-      async () => [proposal("Niacinamide")],
+      reply,
+      reply,
       async () => {
         throw new Error("download failed");
       },
@@ -1043,7 +1103,11 @@ describe("runEncyclopediaLookup", () => {
     expect(await db.prisma.capture.findUniqueOrThrow({ where: { id: capture.id } })).toMatchObject({
       lookupStatus: "finished",
     });
-    expect(await db.prisma.ingredient.count()).toBe(0);
+    expect(await db.prisma.ingredient.count()).toBe(1);
+    expect(await db.prisma.ingredientAlias.count()).toBe(0);
+    expect(await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } })).toMatchObject({
+      matchStatus: "unknown",
+    });
   });
 
   it("stores the ingredient and links only a catalog flag code", async () => {
@@ -1151,5 +1215,45 @@ describe("runEncyclopediaLookup", () => {
       expect.objectContaining({ code: "lookup-gluten", label: "Gluten", enabledByUser: true }),
       expect.objectContaining({ code: "lookup-gluten:wheat", label: "Wheat", enabledByUser: false }),
     ]);
+  });
+
+  it("retries claims for a held preview and does not replace its flags", async () => {
+    await db.prisma.preferenceFlag.create({
+      data: { code: "lookup-gluten", label: "Gluten", categoryScope: "food" },
+    });
+    const capture = await createCapture({ items: [{ rawToken: "Niacinamide", matchStatus: "unknown" }] });
+    stubFetch([proposal("Niacinamide", { flags: ["lookup-gluten"] })], "<p>Water is a solvent.</p>");
+    await runLookup(capture.id);
+    const preview = await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } });
+    expect(preview.matchStatus).toBe("unknown");
+
+    fetchMock.mockReset();
+    stubFetch([proposal("Niacinamide", { flags: ["lookup-not-a-flag"] })]);
+    await runLookup(capture.id);
+
+    const chatBodies = fetchMock.mock.calls
+      .filter((call) => String(call[0]).endsWith("/chat/completions"))
+      .map((call) => JSON.parse(JSON.parse(call[1].body).messages.at(-1).content));
+    expect(chatBodies).toEqual([
+      { tokens: [{ token: "Niacinamide", displayName: "Niacinamide" }] },
+    ]);
+    const item = await db.prisma.captureItem.findFirstOrThrow({ where: { captureId: capture.id } });
+    expect(item).toMatchObject({ matchStatus: "matched", ingredientId: preview.ingredientId });
+    const flags = await db.prisma.ingredientFlag.findMany({ where: { ingredientId: preview.ingredientId! } });
+    expect(flags).toHaveLength(1);
+    expect(await db.prisma.ingredientAlias.count({ where: { ingredientId: preview.ingredientId! } })).toBe(1);
+  });
+});
+
+describe("lookup budget", () => {
+  it("grows the abort and the reclaim window with the tokens sent, then stops", () => {
+    expect(domain.abortMs(1)).toBe(45_000);
+    expect(domain.reclaimMs(0)).toBe(15_000);
+    expect(domain.reclaimMs(1)).toBe(220_000);
+    expect(domain.abortMs(2)).toBe(50_000);
+    expect(domain.reclaimMs(2)).toBe(240_000);
+    expect(domain.abortMs(10)).toBe(90_000);
+    expect(domain.reclaimMs(10)).toBe(400_000);
+    expect(domain.reclaimMs(40)).toBe(domain.reclaimMs(10));
   });
 });

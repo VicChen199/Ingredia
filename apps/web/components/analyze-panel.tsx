@@ -10,19 +10,33 @@ import {
 } from "./ingredient-sources";
 import { FavoriteButton } from "./favorites/favorite-button";
 
-const LOOKUP_STALE_MS = 90_000;
+const LOOKUP_RECLAIM_CAP_MS = 400_000;
 const LOOKUP_POLL_MS = 2_000;
 const LOOKUP_POLL_FAILURES = 3;
 
+function lookupDeadlineMs(capture: {
+  lookupDeadlineAt?: string | null;
+  lookupStartedAt: string | null;
+}): number | null {
+  if (capture.lookupDeadlineAt) {
+    const deadline = Date.parse(capture.lookupDeadlineAt);
+    if (!Number.isNaN(deadline)) return deadline;
+  }
+  if (capture.lookupStartedAt) {
+    const started = Date.parse(capture.lookupStartedAt);
+    if (!Number.isNaN(started)) return started + LOOKUP_RECLAIM_CAP_MS;
+  }
+  return null;
+}
+
 function lookupWithinWindow(
-  capture: { lookupStatus: string; lookupStartedAt: string | null },
+  capture: { lookupStatus: string; lookupStartedAt: string | null; lookupDeadlineAt?: string | null },
   now: number,
 ): boolean {
   if (capture.lookupStatus !== "running") return false;
-  if (!capture.lookupStartedAt) return true;
-  const started = Date.parse(capture.lookupStartedAt);
-  if (Number.isNaN(started)) return true;
-  return now < started + LOOKUP_STALE_MS;
+  const deadline = lookupDeadlineMs(capture);
+  if (deadline === null) return true;
+  return now < deadline;
 }
 
 function withoutId(current: Set<string>, id: string): Set<string> {
@@ -45,6 +59,7 @@ export interface CaptureSummary {
   status: string;
   lookupStatus: "idle" | "running" | "finished";
   lookupStartedAt: string | null;
+  lookupDeadlineAt: string | null;
   blobName: string | null;
   rawText: string | null;
   createdAt: string;
@@ -189,8 +204,10 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
   useEffect(() => {
     const now = Date.now();
     setLookupNow(now);
-    if (selectedCapture?.lookupStatus !== "running" || !selectedCapture.lookupStartedAt) return;
-    const remaining = Date.parse(selectedCapture.lookupStartedAt) + LOOKUP_STALE_MS - now;
+    if (selectedCapture?.lookupStatus !== "running") return;
+    const deadline = lookupDeadlineMs(selectedCapture);
+    if (deadline === null) return;
+    const remaining = deadline - now;
     const captureId = selectedCapture.id;
     if (remaining <= 0) {
       setPollingIds((current) => withoutId(current, captureId));
@@ -201,10 +218,11 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
       setPollingIds((current) => withoutId(current, captureId));
     }, remaining);
     return () => window.clearTimeout(timer);
-  }, [selectedCapture?.id, selectedCapture?.lookupStatus, selectedCapture?.lookupStartedAt]);
+  }, [selectedCapture?.id, selectedCapture?.lookupStatus, selectedCapture?.lookupStartedAt, selectedCapture?.lookupDeadlineAt]);
 
   const selectedStatus = selectedCapture?.lookupStatus;
   const selectedStartedAt = selectedCapture?.lookupStartedAt ?? null;
+  const selectedDeadlineAt = selectedCapture?.lookupDeadlineAt ?? null;
   const selectedDetailId = selectedCapture?.id;
 
   useEffect(() => {
@@ -216,9 +234,9 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
       return;
     }
     if (pollGaveUp.has(id) && !pollingIds.has(id)) return;
-    const started = selectedStartedAt ? Date.parse(selectedStartedAt) : Number.NaN;
-    const withinWindow = selectedStatus === "running" && (
-      !selectedStartedAt || Number.isNaN(started) || lookupNow < started + LOOKUP_STALE_MS
+    const withinWindow = selectedStatus === "running" && lookupWithinWindow(
+      { lookupStatus: selectedStatus, lookupStartedAt: selectedStartedAt, lookupDeadlineAt: selectedDeadlineAt },
+      lookupNow,
     );
     if (!withinWindow && !pollingIds.has(id)) return;
 
@@ -262,6 +280,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
     selectedDetailId,
     selectedStatus,
     selectedStartedAt,
+    selectedDeadlineAt,
     lookupNow,
     pollingIds,
     pollGaveUp,
@@ -279,9 +298,12 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
     selectedCapture.items.some((item) => item.matchStatus === "unknown") &&
     !showLookupWait && !loadingDetail && !analyzing;
 
-  const watchLookup = (id: string, requestedAt: string) => {
+  const watchLookup = (id: string, requestedAt: string, deadlineAt: string | null) => {
     setSelectedCapture((current) => current?.id === id ? {
-      ...current, lookupStatus: "running", lookupStartedAt: requestedAt,
+      ...current,
+      lookupStatus: "running",
+      lookupStartedAt: current.lookupStartedAt ?? requestedAt,
+      lookupDeadlineAt: deadlineAt ?? current.lookupDeadlineAt,
     } : current);
     setPollGaveUp((current) => withoutId(current, id));
     setPollingIds((current) => withId(current, id));
@@ -309,16 +331,17 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
           error?: { code?: string; message?: string };
         } | null;
         if (res.status === 409 && body?.error?.code === "LOOKUP_IN_PROGRESS") {
-          // A race response has no claim time; wait from this request before reclaiming.
-          watchLookup(id, requestedAt);
+          // The error body has no deadline. Hold the button until the detail
+          // poll returns the claim's lookupDeadlineAt. The cap is only a stand-in.
+          watchLookup(id, requestedAt, new Date(Date.now() + LOOKUP_RECLAIM_CAP_MS).toISOString());
           return;
         }
         throw new Error(body?.error?.message ?? `Ingredient lookup failed (${res.status})`);
       }
-      const result = (await res.json()) as { lookupStatus?: string };
+      const result = (await res.json()) as { lookupStatus?: string; lookupDeadlineAt?: string };
       if (result.lookupStatus === "running") {
         console.info("[lookup] response", { captureId: id, lookupStatus: "running" });
-        watchLookup(id, requestedAt);
+        watchLookup(id, requestedAt, result.lookupDeadlineAt ?? null);
       } else if (result.lookupStatus === "idle") {
         console.info("[lookup] response", { captureId: id, lookupStatus: "idle" });
         setPollingIds((current) => withoutId(current, id));
@@ -416,7 +439,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
   const isProcessed = selectedCapture?.status === "parsed";
   const rawText = selectedCapture?.rawText ?? "";
 
-  // Check if any matched ingredient triggers enabled user preferences
+  // A linked ingredient triggers the alert, including a preview that is still unknown.
   const flaggedItems =
     selectedCapture?.items.filter((item) =>
       item.ingredient?.flags.some((f) => f.enabledByUser),

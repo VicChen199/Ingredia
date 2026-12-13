@@ -7,10 +7,10 @@ import {
   runEncyclopediaLookup,
 } from "@project/domain";
 import { log } from "@project/log";
-import { completeEncyclopediaLookup, downloadCitationPage } from "@project/services";
+import { completeEncyclopediaClaims, completeEncyclopediaProfile, downloadCitationPage } from "@project/services";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 120;
+export const maxDuration = 400;
 
 type RouteContext = { params: Promise<{ id: string }> };
 
@@ -40,14 +40,22 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
       log.info({ captureId: id }, "lookup: nothing to look up");
       return Response.json({ lookupStatus: "idle" });
     }
-    const claimed = await claimEncyclopediaLookup(id, userId);
-    if (!claimed) throw new LookupError("LOOKUP_IN_PROGRESS", 409, "a lookup is already running");
+    const deadline = await claimEncyclopediaLookup(id, userId);
+    if (!deadline) throw new LookupError("LOOKUP_IN_PROGRESS", 409, "a lookup is already running");
     after(() =>
-      runEncyclopediaLookup(id, userId, completeEncyclopediaLookup, downloadCitationPage).catch(
-        (error: unknown) => {
-          log.error({ err: error, captureId: id }, "encyclopedia lookup failed");
-        },
-      ),
+      runEncyclopediaLookup(
+        id,
+        userId,
+        completeEncyclopediaProfile,
+        completeEncyclopediaClaims,
+        downloadCitationPage,
+      ).catch((error: unknown) => {
+        log.error({ err: error, captureId: id }, "encyclopedia lookup failed");
+      }),
+    );
+    return Response.json(
+      { lookupStatus: "running", lookupDeadlineAt: deadline.toISOString() },
+      { status: 202 },
     );
   } catch (error) {
     if (error instanceof LookupError) {
@@ -58,5 +66,4 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     return errorResponse("LOOKUP_FAILED", "the lookup could not be started", 500);
   }
 
-  return Response.json({ lookupStatus: "running" }, { status: 202 });
 }

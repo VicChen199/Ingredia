@@ -224,8 +224,9 @@ model Capture {
   userId          String        @map("user_id")
   source          CaptureSource
   status          CaptureStatus
-  lookupStatus    LookupStatus  @default(idle) @map("lookup_status")
-  lookupStartedAt DateTime?     @map("lookup_started_at")
+  lookupStatus     LookupStatus @default(idle) @map("lookup_status")
+  lookupStartedAt  DateTime?    @map("lookup_started_at")
+  lookupDeadlineAt DateTime?    @map("lookup_deadline_at")
   blobName        String?       @map("blob_name")
   rawText         String?       @map("raw_text")
   createdAt       DateTime      @default(now()) @map("created_at")
