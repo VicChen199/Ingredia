@@ -18,6 +18,15 @@ describe("ingredient text parsing", () => {
       .toEqual(["Water]", "Glycerin [plant)", "Citric Acid"]);
   });
 
+  it("keeps a new name after contains and drops a repeat or a non-ingredient", () => {
+    expect(tokenize("wheat flour, salt, Contains: wheat flour, milk"))
+      .toEqual(["wheat flour", "salt", "milk"]);
+    expect(tokenize("Water, Contains a bioengineered food ingredient. May contain peanuts."))
+      .toEqual(["Water"]);
+    expect(tokenize("Contains wheat and soy"))
+      .toEqual(["wheat", "soy"]);
+  });
+
   it("drops facility notes and keeps the ingredient a contains-less-than note introduces", () => {
     expect(tokenize("salt (manufactured on shared equipment with milk), yeast"))
       .toEqual(["salt", "yeast"]);

@@ -54,6 +54,8 @@ describe("cleanLabelText", () => {
     );
     expect(body.messages[0].content).toContain("manufactured on shared equipment with milk");
     expect(body.messages[0].content).toContain("Contains 2% or less of: yeast, soybean oil");
+    expect(body.messages[0].content).toContain("Drop a remaining name when it repeats an ingredient already listed");
+    expect(body.messages[0].content).toContain("May contain peanuts");
     expect(body.messages.at(-1)).toEqual({ role: "user", content: LABEL });
   });
 

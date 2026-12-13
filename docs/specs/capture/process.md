@@ -83,7 +83,9 @@ kept together, bracketed sub-ingredients listed as their own names
 `Artificial food coloring (Red 40, Blue #1)` → `Artificial food coloring, Red 40, Blue #1`;
 `dough conditioners (sodium stearoyl lactylate, DATEM, ascorbic acid)` → `dough conditioners, sodium stearoyl lactylate, DATEM, ascorbic acid`),
 notes surrounding an ingredient removed (`salt (manufactured on shared equipment with milk)` → `salt`;
-`Contains 2% or less of: yeast, soybean oil` → `yeast, soybean oil`;
+a phrase that uses `contains` removed, then each remaining name kept only when it is a new ingredient: `Contains 2% or less of: yeast, soybean oil` → `yeast, soybean oil`;
+after `wheat flour`, `Contains: wheat flour, milk` keeps `milk` and drops the repeat;
+`May contain peanuts` and `Contains a bioengineered food ingredient` dropped;
 a bare `Manufactured on equipment that also processes soy` dropped), and anything
 that is not an ingredient dropped (brand names, "may contain" warnings, net
 weight). Cleanup runs before the Capture's status is claimed, on pasted text
@@ -112,10 +114,10 @@ each name inside it, including a nested group, become their own tokens.
 `Fragrance (Parfum, Limonene)` is three tokens. `dough conditioners (sodium stearoyl lactylate, DATEM, ascorbic acid)` is four.
 An unmatched bracket does not swallow later ingredients. A note that is not an
 ingredient is removed. `manufactured on ...`, `processed on ...`, `produced on ...`,
-and `made on ...` are dropped. A lead-in `contains less than ...` or
-`contains 2% or less of ...` is removed and the ingredient names after it are
-kept. `salt (manufactured on shared equipment with milk)` is `salt`.
+and `made on ...` are dropped. A phrase that uses `contains` or `contain` is removed. Each name that remains is kept when it is a new ingredient, and dropped when it repeats an ingredient already emitted or when it is not an ingredient. `May contain` is a precaution, so nothing after it is kept. `salt (manufactured on shared equipment with milk)` is `salt`.
 `Contains 2% or less of: yeast, soybean oil` is `yeast` and `soybean oil`.
+`wheat flour, Contains: wheat flour, milk` is `wheat flour` and `milk`.
+`Contains a bioengineered food ingredient` leaves no token.
 Tokens are trimmed, a trailing period is dropped, and empty tokens are discarded.
 
 `raw_token` is the token as parsed: the cleaned name when cleanup ran, the
@@ -165,6 +167,7 @@ ingredient breakdown structure are unchanged.
 | `text: "Ingredients: Coconut Oil; Crème."` | Two items: `Coconut Oil` → `matched`; `Crème` normalizes to `creme` → `unknown`. |
 | `text: "Fragrance (Parfum, Limonene)"`, no model configured | Three items: `Fragrance`, `Parfum`, `Limonene`, each matched on its own. |
 | `text: "dough conditioners (sodium stearoyl lactylate, DATEM), salt (manufactured on shared equipment with milk). Contains 2% or less of: yeast. Manufactured on equipment that also processes soy."` | Five items: `dough conditioners`, `sodium stearoyl lactylate`, `DATEM`, `salt`, `yeast`. The facility notes are gone. |
+| `text: "Wheat flour, Contains: wheat flour, milk. May contain peanuts. Contains a bioengineered food ingredient."` | Two items: `Wheat flour`, `milk`. The repeated flour, the precaution, and the bioengineered statement are gone. |
 | `text: "Fragrance (Parfum, Limonene)"`, model configured | Three items: `Fragrance`, `Parfum`, `Limonene`, each matched on its own. |
 | `text: "Artificial food coloring (Red 40, Blue #1)"`, model configured | Three items: `Artificial food coloring`, `Red 40`, `Blue #1`. `Blue #1` normalizes to `blue 1`. |
 | Model configured, `text: "Brand X Lotion INGREDIENTS: Aqua, Shea Butt3r; Parfum. Keep out of reach of children."` | Three items: `Aqua`, `Shea Butter`, `Parfum`. |
