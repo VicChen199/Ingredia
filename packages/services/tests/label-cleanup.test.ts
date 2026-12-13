@@ -46,6 +46,16 @@ describe("cleanLabelText", () => {
     expect(init.headers.Authorization).toBe("Bearer test-key");
     const body = JSON.parse(init.body);
     expect(body.model).toBe("generate");
+    expect(body.messages[0].content).toContain(
+      "Artificial food coloring (Red 40, Blue #1) becomes Artificial food coloring, Red 40, Blue #1",
+    );
+    expect(body.messages[0].content).toContain(
+      "Dough conditioners (sodium stearoyl lactylate, DATEM, ascorbic acid)",
+    );
+    expect(body.messages[0].content).toContain("manufactured on shared equipment with milk");
+    expect(body.messages[0].content).toContain("Contains 2% or less of: yeast, soybean oil");
+    expect(body.messages[0].content).toContain("Drop a remaining name when it repeats an ingredient already listed");
+    expect(body.messages[0].content).toContain("May contain peanuts");
     expect(body.messages.at(-1)).toEqual({ role: "user", content: LABEL });
   });
 

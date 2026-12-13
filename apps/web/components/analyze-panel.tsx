@@ -2,13 +2,64 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { orderIngredientBreakdown } from "./ingredient-order";
-import { IngredientSources, type IngredientEvidence } from "./ingredient-sources";
+import {
+  IngredientSources,
+  IngredientRegulatoryStatuses,
+  type IngredientEvidence,
+  type IngredientRegulatoryStatus,
+} from "./ingredient-sources";
 import { FavoriteButton } from "./favorites/favorite-button";
+
+const LOOKUP_RECLAIM_CAP_MS = 400_000;
+const LOOKUP_POLL_MS = 2_000;
+const LOOKUP_POLL_FAILURES = 3;
+
+function lookupDeadlineMs(capture: {
+  lookupDeadlineAt?: string | null;
+  lookupStartedAt: string | null;
+}): number | null {
+  if (capture.lookupDeadlineAt) {
+    const deadline = Date.parse(capture.lookupDeadlineAt);
+    if (!Number.isNaN(deadline)) return deadline;
+  }
+  if (capture.lookupStartedAt) {
+    const started = Date.parse(capture.lookupStartedAt);
+    if (!Number.isNaN(started)) return started + LOOKUP_RECLAIM_CAP_MS;
+  }
+  return null;
+}
+
+function lookupWithinWindow(
+  capture: { lookupStatus: string; lookupStartedAt: string | null; lookupDeadlineAt?: string | null },
+  now: number,
+): boolean {
+  if (capture.lookupStatus !== "running") return false;
+  const deadline = lookupDeadlineMs(capture);
+  if (deadline === null) return true;
+  return now < deadline;
+}
+
+function withoutId(current: Set<string>, id: string): Set<string> {
+  if (!current.has(id)) return current;
+  const next = new Set(current);
+  next.delete(id);
+  return next;
+}
+
+function withId(current: Set<string>, id: string): Set<string> {
+  if (current.has(id)) return current;
+  const next = new Set(current);
+  next.add(id);
+  return next;
+}
 
 export interface CaptureSummary {
   id: string;
   source: string;
   status: string;
+  lookupStatus: "idle" | "running" | "finished";
+  lookupStartedAt: string | null;
+  lookupDeadlineAt: string | null;
   blobName: string | null;
   rawText: string | null;
   createdAt: string;
@@ -30,6 +81,8 @@ export interface CaptureItemDetail {
       summary: string;
     } | null;
     evidence: IngredientEvidence[];
+    regulatoryStatuses: IngredientRegulatoryStatus[];
+    hasAlias: boolean;
     flags: Array<{
       id: string;
       code: string;
@@ -39,6 +92,14 @@ export interface CaptureItemDetail {
       enabledByUser: boolean;
     }>;
   } | null;
+}
+
+function itemNeedsLookup(item: CaptureItemDetail): boolean {
+  if (item.matchStatus === "unknown") return true;
+  return item.matchStatus === "matched"
+    && item.ingredient !== null
+    && !item.ingredient.hasAlias
+    && item.ingredient.evidence.length === 0;
 }
 
 export interface CaptureDetail extends CaptureSummary {
@@ -80,6 +141,10 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
   const [loadingCaptures, setLoadingCaptures] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [pendingLookups, setPendingLookups] = useState<Set<string>>(() => new Set());
+  const [pollingIds, setPollingIds] = useState<Set<string>>(() => new Set());
+  const [pollGaveUp, setPollGaveUp] = useState<Set<string>>(() => new Set());
+  const [lookupNow, setLookupNow] = useState(Date.now);
   const [ingredientText, setIngredientText] = useState("");
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
 
@@ -143,6 +208,164 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
       setSelectedCapture(null);
     }
   }, [selectedCaptureId, fetchCaptureDetail]);
+
+  // Restore the lookup button when the claim window ends, and stop polling then.
+  useEffect(() => {
+    const now = Date.now();
+    setLookupNow(now);
+    if (selectedCapture?.lookupStatus !== "running") return;
+    const deadline = lookupDeadlineMs(selectedCapture);
+    if (deadline === null) return;
+    const remaining = deadline - now;
+    const captureId = selectedCapture.id;
+    if (remaining <= 0) {
+      setPollingIds((current) => withoutId(current, captureId));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setLookupNow(Date.now());
+      setPollingIds((current) => withoutId(current, captureId));
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [selectedCapture?.id, selectedCapture?.lookupStatus, selectedCapture?.lookupStartedAt, selectedCapture?.lookupDeadlineAt]);
+
+  const selectedStatus = selectedCapture?.lookupStatus;
+  const selectedStartedAt = selectedCapture?.lookupStartedAt ?? null;
+  const selectedDeadlineAt = selectedCapture?.lookupDeadlineAt ?? null;
+  const selectedDetailId = selectedCapture?.id;
+
+  useEffect(() => {
+    const id = selectedCaptureId;
+    if (!id || selectedDetailId !== id) return;
+    if (selectedStatus === "finished") {
+      if (pollingIds.has(id)) setPollingIds((current) => withoutId(current, id));
+      if (pollGaveUp.has(id)) setPollGaveUp((current) => withoutId(current, id));
+      return;
+    }
+    if (pollGaveUp.has(id) && !pollingIds.has(id)) return;
+    const withinWindow = selectedStatus === "running" && lookupWithinWindow(
+      { lookupStatus: selectedStatus, lookupStartedAt: selectedStartedAt, lookupDeadlineAt: selectedDeadlineAt },
+      lookupNow,
+    );
+    if (!withinWindow && !pollingIds.has(id)) return;
+
+    let cancelled = false;
+    let failures = 0;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        if (cancelled) return;
+        try {
+          const res = await fetch(`/api/captures/${encodeURIComponent(id)}`, {
+            headers: { Accept: "application/json" },
+            cache: "no-store",
+          });
+          if (!res.ok) throw new Error(`Failed to refresh lookup (${res.status})`);
+          const data = (await res.json()) as CaptureDetail;
+          if (cancelled || data.id !== id) return;
+          failures = 0;
+          setSelectedCapture((current) => current?.id === id ? data : current);
+          if (data.lookupStatus === "finished") {
+            setPollingIds((current) => withoutId(current, id));
+            setPollGaveUp((current) => withoutId(current, id));
+          }
+        } catch {
+          if (cancelled) return;
+          failures += 1;
+          if (failures < LOOKUP_POLL_FAILURES) return;
+          cancelled = true;
+          setPollingIds((current) => withoutId(current, id));
+          setPollGaveUp((current) => withId(current, id));
+          setToast({ message: "Could not refresh the lookup.", type: "error" });
+        }
+      })();
+    }, LOOKUP_POLL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    selectedCaptureId,
+    selectedDetailId,
+    selectedStatus,
+    selectedStartedAt,
+    selectedDeadlineAt,
+    lookupNow,
+    pollingIds,
+    pollGaveUp,
+  ]);
+
+  const postInFlight = selectedCaptureId !== null && pendingLookups.has(selectedCaptureId);
+  const pollingThis = selectedCaptureId !== null && pollingIds.has(selectedCaptureId);
+  const lookupRunning = selectedCapture !== null
+    && selectedCapture.id === selectedCaptureId
+    && lookupWithinWindow(selectedCapture, lookupNow);
+  const showLookupWait = selectedCapture?.lookupStatus !== "finished"
+    && (postInFlight || lookupRunning || pollingThis);
+  const canLookup = selectedCapture?.id === selectedCaptureId &&
+    selectedCapture?.status === "parsed" &&
+    selectedCapture.items.some(itemNeedsLookup) &&
+    !showLookupWait && !loadingDetail && !analyzing;
+
+  const watchLookup = (id: string, requestedAt: string, deadlineAt: string | null) => {
+    setSelectedCapture((current) => current?.id === id ? {
+      ...current,
+      lookupStatus: "running",
+      lookupStartedAt: current.lookupStartedAt ?? requestedAt,
+      lookupDeadlineAt: deadlineAt ?? current.lookupDeadlineAt,
+    } : current);
+    setPollGaveUp((current) => withoutId(current, id));
+    setPollingIds((current) => withId(current, id));
+  };
+
+  const handleLookup = async () => {
+    if (!selectedCaptureId || !canLookup || postInFlight) return;
+    const id = selectedCaptureId;
+    const requestedAt = new Date().toISOString();
+    console.info("[lookup] button clicked", {
+      captureId: id,
+      unknown: selectedCapture?.items
+        .filter(itemNeedsLookup)
+        .map((item) => item.rawToken) ?? [],
+    });
+    setPendingLookups((current) => new Set(current).add(id));
+    setToast(null);
+    try {
+      const res = await fetch(`/api/captures/${encodeURIComponent(id)}/lookup`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as {
+          error?: { code?: string; message?: string };
+        } | null;
+        if (res.status === 409 && body?.error?.code === "LOOKUP_IN_PROGRESS") {
+          // The error body has no deadline. Hold the button until the detail
+          // poll returns the claim's lookupDeadlineAt. The cap is only a stand-in.
+          watchLookup(id, requestedAt, new Date(Date.now() + LOOKUP_RECLAIM_CAP_MS).toISOString());
+          return;
+        }
+        throw new Error(body?.error?.message ?? `Ingredient lookup failed (${res.status})`);
+      }
+      const result = (await res.json()) as { lookupStatus?: string; lookupDeadlineAt?: string };
+      if (result.lookupStatus === "running") {
+        console.info("[lookup] response", { captureId: id, lookupStatus: "running" });
+        watchLookup(id, requestedAt, result.lookupDeadlineAt ?? null);
+      } else if (result.lookupStatus === "idle") {
+        console.info("[lookup] response", { captureId: id, lookupStatus: "idle" });
+        setPollingIds((current) => withoutId(current, id));
+      } else {
+        throw new Error("The lookup did not start.");
+      }
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : "Unable to look up ingredients.",
+        type: "error",
+      });
+    } finally {
+      setPendingLookups((current) => withoutId(current, id));
+    }
+  };
 
   // 3. Trigger Scanning and OCR processing
   const handleAnalyze = async () => {
@@ -225,7 +448,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
   const isProcessed = selectedCapture?.status === "parsed";
   const rawText = selectedCapture?.rawText ?? "";
 
-  // Check if any matched ingredient triggers enabled user preferences
+  // A linked ingredient triggers the alert, including a preview that is still unknown.
   const flaggedItems =
     selectedCapture?.items.filter((item) =>
       item.ingredient?.flags.some((f) => f.enabledByUser),
@@ -286,10 +509,6 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
           <p className="mt-2 text-xs text-neutral-600">When supplied, this text is analyzed instead of reading the image. Leave it empty to use OCR, then choose Analyze Photo.</p>
         </details>
       )}
-      {selectedCapture && selectedCapture.status !== "uploaded" && (
-        <p className="text-sm text-neutral-600">This capture keeps its saved analysis. <a href="/capture" className="underline">Upload a new photo</a> to analyze it again with the updated parser.</p>
-      )}
-
       {toast && (
         <div
           role="alert"
@@ -397,6 +616,20 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
             </span>
           </div>
 
+          <div aria-live="polite">
+            {showLookupWait ? (
+              <p role="status" className="text-sm text-white">Looking up ingredients…</p>
+            ) : canLookup && (
+              <button
+                type="button"
+                onClick={() => void handleLookup()}
+                className="inline-flex cursor-pointer items-center rounded-md border border-white bg-white px-4 py-2 text-sm font-bold text-forest shadow-sm hover:bg-ivory focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+              >
+                Look up unknown ingredients
+              </button>
+            )}
+          </div>
+
           {/* User Preference Alerts Banner */}
           {flaggedItems.length > 0 && (
             <div
@@ -459,6 +692,7 @@ export function AnalyzePanel({ initialCaptureId }: AnalyzePanelProps) {
                               </p>
                             )}
                             <IngredientSources evidence={item.ingredient.evidence} />
+                            <IngredientRegulatoryStatuses statuses={item.ingredient.regulatoryStatuses} />
                           </div>
                         ) : (
                           <span className="text-neutral-400 italic">Not in encyclopedia</span>

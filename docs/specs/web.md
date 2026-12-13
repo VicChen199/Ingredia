@@ -27,8 +27,19 @@ on every branch, for every feature.
 - `/analyze` renders the ingredient analysis and OCR scanning panel for signed-in users in the
   main content pane. Users select a photo from their captures and click Analyze to trigger OCR
   and ingredient processing, displaying the selected picture alongside a dedicated text box
-  showing the raw extracted label text and matched ingredient flags. Unauthenticated visits to
-  `/analyze` redirect to `/login`.
+  showing the raw extracted label text and matched ingredient flags. Analyze performs one
+  process request and one detail fetch. Parsed captures with unknown ingredients offer
+  **Look up unknown ingredients**, replacing it with **Looking up ingredients…** while that
+  capture's lookup is in flight. The bodyless lookup POST returns `202` after the claim.
+  The screen polls that capture's detail until the lookup is finished and can open another
+  capture, Favorites, or Preferences in the meantime. The finished detail updates the
+  breakdown, including profile summaries, sources, and regulatory entries with http(s)
+  authority links. Dropped tokens remain **Not in encyclopedia** and can be looked up again.
+  Captures with only matched or ambiguous items hide the button. A running lookup hides it
+  until its 90-second claim window expires locally. There is no automatic lookup.
+  `LOOKUP_IN_PROGRESS` hides the button without a failure toast, and lookup failures
+  display their error. See [encyclopedia lookup](capture/encyclopedia-lookup.md).
+  Unauthenticated visits to `/analyze` redirect to `/login`.
 
 ## Ingredient breakdown ordering
 
@@ -49,6 +60,7 @@ This display-only behavior is defined in [breakdown order](capture/breakdown-ord
 
 - `GET /api/captures` returns the list of owned captures for the signed-in user.
 - `GET /api/captures/:id` returns details of the owned capture including items and preference flags.
+- `POST /api/captures/:id/lookup` claims a parsed capture and returns `202` while the lookup continues in the web process. See [encyclopedia lookup](capture/encyclopedia-lookup.md).
 - `GET /api/captures/:id/image` streams the image binary from blob storage with appropriate MIME headers.
 - `PATCH /api/captures/:id` renames an owned capture's attachment filename, updating blob storage and the database.
 - `DELETE /api/captures/:id` deletes the owned capture and its stored attachment, returning 204.

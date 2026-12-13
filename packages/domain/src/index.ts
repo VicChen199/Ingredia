@@ -33,6 +33,19 @@ export {
   type MatchStatus,
   type ProcessedItem,
 } from "./process";
+export {
+  LOOKUP_RECLAIM_CAP_MS,
+  LookupError,
+  abortMs,
+  citationUrlAllowed,
+  claimEncyclopediaLookup,
+  readEncyclopediaLookupTarget,
+  reclaimMs,
+  runEncyclopediaLookup,
+  type CitationPageDownloader,
+  type EncyclopediaClaimsModel,
+  type EncyclopediaProfileModel,
+} from "./encyclopedia-lookup";
 
 export const preferenceFlagParamsSchema = z.object({
   flagId: z.string().min(1),

@@ -27,6 +27,9 @@ const captureReadSelect = {
   id: true,
   source: true,
   status: true,
+  lookupStatus: true,
+  lookupStartedAt: true,
+  lookupDeadlineAt: true,
   blobName: true,
   rawText: true,
   createdAt: true,
@@ -46,6 +49,7 @@ const captureReadSelect = {
           profile: {
             select: { originSummary: true, manufacturerUse: true, summary: true },
           },
+          aliases: { select: { ingredientId: true }, take: 1 },
           flags: {
             orderBy: { flag: { code: "asc" } },
             select: {
@@ -103,10 +107,16 @@ function toCaptureView(row: CaptureReadRow, enabledFlags: Set<string>) {
     ...row,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+    lookupStartedAt: row.lookupStartedAt === null ? null : row.lookupStartedAt.toISOString(),
+    lookupDeadlineAt: row.lookupDeadlineAt === null ? null : row.lookupDeadlineAt.toISOString(),
     items: row.items.map(({ ingredient, ...item }) => ({
       ...item,
       ingredient: ingredient === null ? null : {
-        ...ingredient,
+        id: ingredient.id,
+        slug: ingredient.slug,
+        displayName: ingredient.displayName,
+        hasAlias: ingredient.aliases.length > 0,
+        profile: ingredient.profile,
         flags: ingredient.flags.map(({ flag, productCategory }) => ({
           ...flag,
           productCategory,

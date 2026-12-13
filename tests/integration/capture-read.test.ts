@@ -142,11 +142,12 @@ describe("capture reads", () => {
     expect(response.status).toBe(200);
     const view = await response.json();
     expect(view).toEqual({
-      id: "cap-1", source: "camera", status: "parsed", blobName: null,
+      id: "cap-1", source: "camera", status: "parsed",
+      lookupStatus: "idle", lookupStartedAt: null, lookupDeadlineAt: null, blobName: null,
       rawText: "Wheat, mystery, collision", createdAt: expect.any(String), updatedAt: expect.any(String),
       items: [
         { sortOrder: 0, rawToken: "Wheat", ingredientId: "wheat", matchStatus: "matched", ingredient: {
-          id: "wheat", slug: "wheat", displayName: "Wheat",
+          id: "wheat", slug: "wheat", displayName: "Wheat", hasAlias: false,
           profile: { originSummary: "plant", manufacturerUse: "Binder", summary: "Contains gluten." },
           flags: [
             { id: "flag-g", code: "gluten", label: "Gluten", categoryScope: "food", productCategory: "food", enabledByUser: true },
@@ -164,7 +165,7 @@ describe("capture reads", () => {
         { sortOrder: 1, rawToken: "mystery", ingredientId: null, matchStatus: "unknown", ingredient: null },
         { sortOrder: 2, rawToken: "collision", ingredientId: null, matchStatus: "ambiguous", ingredient: null },
         { sortOrder: 3, rawToken: "Bare", ingredientId: "bare", matchStatus: "matched", ingredient: {
-          id: "bare", slug: "bare", displayName: "Bare", profile: null, flags: [],
+          id: "bare", slug: "bare", displayName: "Bare", hasAlias: false, profile: null, flags: [],
           evidence: [], regulatoryStatuses: [],
         } },
       ],
